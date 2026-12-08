@@ -208,7 +208,7 @@ async function main() {
           store,
         );
         await Promise.all([
-          config.agents.opencode.enabled
+          config.agents.opencode.enabled && config.opencodeGoUsage
             ? refreshOpenCodeGoUsage(store, config)
             : undefined,
           subscriptions.cursor

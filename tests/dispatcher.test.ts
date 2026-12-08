@@ -516,6 +516,33 @@ test("active originating Codex turn defers wake until idle and acknowledgement s
     f.cleanup();
   }
 });
+test("a Codex chat that stays busy past the wait limit falls back to the inbox", async () => {
+  const f = fixture();
+  const historyPath = join(f.root, "thread-history.sqlite");
+  const history = new DatabaseSync(historyPath);
+  try {
+    history.exec(
+      "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, root_turn_id TEXT, rollout_ordinal INTEGER, status TEXT)",
+    );
+    const origin = { client: "codex" as const, sessionId: randomUUID() };
+    history
+      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)")
+      .run(origin.sessionId, "root", "root", 1, "inProgress");
+    const config = {
+      ...f.config,
+      snooze: { ...f.config.snooze!, codexHistory: historyPath },
+    };
+    const task = submit(f.store, config, { ...f.input, origin });
+    finish(f.store, task.id, { status: "completed" });
+    f.store.update(task.id, { finishedAt: Date.now() - 31 * 60_000 });
+    await reconcileDelivery(f.store, config);
+    assert.equal(scheduled(f.root), 0);
+    assert.equal(f.store.get(task.id).delivery, "inbox");
+  } finally {
+    history.close();
+    f.cleanup();
+  }
+});
 test("an unacknowledged terminal result gets exactly one wake after the grace", async () => {
   const f = fixture();
   try {

@@ -528,7 +528,10 @@ export async function availability(
             if (
               models.code ||
               models.stopReason ||
-              !modelIds.length ||
+              (!modelIds.length &&
+                stripVTControlCharacters(models.stdout)
+                  .split("\n")
+                  .filter((line) => line.trim()).length < 2) ||
               /no models available|authentication required|not logged in/i.test(
                 models.stdout + models.stderr,
               )
@@ -537,7 +540,11 @@ export async function availability(
                 "Cursor CLI has no accessible models; run agent login and verify agent models",
               );
             const configuredModel = config.agents[agent].model;
-            if (configuredModel && !modelIds.includes(configuredModel))
+            if (
+              configuredModel &&
+              modelIds.length &&
+              !modelIds.includes(configuredModel)
+            )
               throw new Error(
                 "Configured Cursor model is unavailable; check agent models and update dispatcher configuration",
               );

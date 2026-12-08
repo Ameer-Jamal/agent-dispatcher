@@ -176,6 +176,8 @@ export function cancel(store: Store, id: string) {
 }
 /** A queued Codex wake cannot be retracted, so give the originating chat time to acknowledge first. */
 export const ACK_GRACE_MS = 45000;
+// After this long, a Codex chat that is busy or unreadable stops blocking delivery.
+const WAKE_MAX_WAIT_MS = 30 * 60_000;
 export async function registerSnooze(store: Store, config: Config, task: Task) {
   if (
     task.input.origin?.client !== "codex" ||
@@ -198,8 +200,17 @@ export async function registerSnooze(store: Store, config: Config, task: Task) {
     config.snooze.codexHistory &&
     codexTurnState(config.snooze.codexHistory, task.input.origin.sessionId) !==
       "idle"
-  )
+  ) {
+    if (Date.now() < (task.finishedAt ?? task.updatedAt) + WAKE_MAX_WAIT_MS)
+      return;
+    store.transition(task.id, (t) => t.delivery === "pending", {
+      delivery: "inbox",
+      error:
+        task.error ??
+        "Codex chat stayed busy or unreadable: result remains in dispatcher inbox",
+    });
     return;
+  }
   // Persist an uncertain marker before crossing the process boundary. Never repeat an ambiguous schedule.
   if (!store.claimDelivery(task.id, ["pending"])) return;
   const args = [...config.snooze.args];

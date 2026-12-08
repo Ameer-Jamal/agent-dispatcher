@@ -55,6 +55,19 @@ export function bedrockEnv(config: BedrockConfig): NodeJS.ProcessEnv {
     if (/^(ANTHROPIC_|CLAUDE_CODE_PROVIDER_|CLAUDE_CODE_BEDROCK_)/.test(key))
       delete env[key];
   }
+  // Keep non-secret AWS CLI location settings that subscriptionEnv strips, and make
+  // the AWS CLI findable from a service with a minimal PATH.
+  for (const key of [
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CA_BUNDLE",
+  ])
+    if (process.env[key]) env[key] = process.env[key];
+  const extraPath = ["/opt/homebrew/bin", "/usr/local/bin"].filter(
+    (dir) => !(env.PATH ?? "").split(":").includes(dir),
+  );
+  if (extraPath.length)
+    env.PATH = [env.PATH, ...extraPath].filter(Boolean).join(":");
   return {
     ...env,
     AWS_PROFILE: config.profile,
