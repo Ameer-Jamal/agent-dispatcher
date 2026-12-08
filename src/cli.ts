@@ -16,6 +16,12 @@ import {
   readinessNote,
 } from "./usage.js";
 import { applyPatch } from "./worktree.js";
+import { run, subscriptionEnv } from "./process.js";
+import {
+  recordAccountPlan,
+  readAccountPlan,
+  quotaDiagnostic,
+} from "./doctor-evidence.js";
 import { bedrockIdentity } from "./bedrock.js";
 import { buildReport, renderReport } from "./report.js";
 import { MuseRequests, museRequestSchema, museStatus } from "./muse.js";

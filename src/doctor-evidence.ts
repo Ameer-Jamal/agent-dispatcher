@@ -2,7 +2,7 @@ import type { Agent, Config } from "./config.js";
 import type { Store } from "./store.js";
 
 const planPattern =
-  /^(?:free|hobby|go|plus|pro|premium|start|super|ultra|max|team|teams|business|enterprise|edu|education)(?:[ _+-][a-z0-9+]+|+){0,4}$/i;
+  /^(?:free|hobby|go|plus|pro|premium|start|super|ultra|max|team|teams|business|enterprise|edu|education)(?:[ _+-][a-z0-9+]+|\+){0,4}$/i;
 
 export function accountPlan(value: unknown) {
   return typeof value === "string" &&

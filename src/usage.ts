@@ -177,9 +177,7 @@ export function subscriptionAuthenticated(store: Store) {
 }
 export const readinessNote =
   "workerHealthy is dispatcher service liveness only; providers[agent].ready reflects sign-in and cooldown. Neither proves a model began work.";
-export async function codexAccount(
-  config: Config,
-): Promise<{
+export async function codexAccount(config: Config): Promise<{
   subscription: boolean;
   limits: unknown;
   limitsError?: string;
@@ -278,7 +276,7 @@ export async function codexAccount(
         child.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
         const account = (await rpc("account/read", {
           refreshToken: false,
-        })) as { account?: { type?: string } | null };
+        })) as { account?: { type?: string; planType?: string } | null };
         const subscription = account.account?.type === "chatgpt";
         let limitsError: string | undefined;
         const limits = subscription
@@ -291,7 +289,7 @@ export async function codexAccount(
           subscription,
           limits,
           limitsError,
-          plan: account?.planType,
+          plan: account.account?.planType,
         });
       } catch (e) {
         finish(e instanceof Error ? e : new Error(String(e)));
