@@ -22,6 +22,7 @@ export function bedrockCandidate(
   config: Config,
   task: TaskInput,
   now = Date.now(),
+  available?: Partial<Record<string, boolean>>,
 ) {
   if (
     !config.bedrock?.enabled ||
@@ -41,9 +42,11 @@ export function bedrockCandidate(
   const inCooldown = [codex, store.usage("claude")].some((usage) =>
     activeQuotaCooldown(usage, now),
   );
-  return measuredLow || inCooldown || task.bedrockEmergency.claudeLow
-    ? config.bedrock
-    : undefined;
+  // claudeLow is a coordinator claim, so it only counts while Claude is signed in;
+  // a logged-out or unavailable Claude must never authorize billed Bedrock runs.
+  const claudeLow =
+    task.bedrockEmergency.claudeLow === true && available?.claude === true;
+  return measuredLow || inCooldown || claudeLow ? config.bedrock : undefined;
 }
 
 export function bedrockEnv(config: BedrockConfig): NodeJS.ProcessEnv {
@@ -108,8 +111,12 @@ export function constrainBedrockArgs(args: string[], config: BedrockConfig) {
       "Bash(aws *)",
       "Agent",
       "Task",
-      `Read(${credentials}/**)`,
-      `Edit(${credentials}/**)`,
+      // "~/" is home-relative and "//" is filesystem-absolute; a single leading "/"
+      // would be project-relative and match nothing.
+      "Read(~/.aws/**)",
+      "Edit(~/.aws/**)",
+      `Read(/${credentials}/**)`,
+      `Edit(/${credentials}/**)`,
     ],
   };
   args[settingsIndex] = JSON.stringify(settings);

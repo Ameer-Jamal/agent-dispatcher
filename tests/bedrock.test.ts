@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   bedrockCandidate,
   bedrockEnv,
+  constrainBedrockArgs,
   reserveBedrockRun,
 } from "../src/bedrock.js";
 import { configSchema } from "../src/config.js";
@@ -42,9 +43,16 @@ test("a Bedrock worker uses a pinned AWS route only after normal routing is exha
     await runTask(f.store, config, denied.id);
     assert.equal(f.store.get(denied.id).status, "blocked");
 
+    f.store.setUsage({
+      agent: "codex",
+      pool: "chatgpt-primary",
+      quality: "measured",
+      observedAt: Date.now(),
+      remainingPercent: 25,
+    });
     const task = submit(f.store, config, {
       ...f.input,
-      bedrockEmergency: { companyWork: true, claudeLow: true },
+      bedrockEmergency: { companyWork: true },
     });
     f.store.update(task.id, { status: "running" });
     await runTask(f.store, config, task.id);
@@ -164,4 +172,62 @@ test("OpenCode Go quota maps used percentages to three provider windows", async 
       ["monthly", 80, null],
     ],
   );
+});
+
+test("claudeLow alone never authorizes Bedrock while Claude is not signed in", () => {
+  const f = fixture();
+  try {
+    const config = configFor(f);
+    const task = {
+      ...f.input,
+      bedrockEmergency: { companyWork: true as const, claudeLow: true },
+    };
+    const now = Date.now();
+    assert.equal(bedrockCandidate(f.store, config, task, now), undefined);
+    assert.equal(
+      bedrockCandidate(f.store, config, task, now, { claude: false }),
+      undefined,
+    );
+    assert.ok(bedrockCandidate(f.store, config, task, now, { claude: true }));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("null Bedrock caps require unlimitedEmergency", () => {
+  const f = fixture();
+  try {
+    const base = configFor(f);
+    for (const cap of ["maxBudgetUsd", "maxRunsPerDay", "maxRunsPerMonth"]) {
+      assert.throws(() =>
+        configSchema.parse({
+          ...f.config,
+          bedrock: { ...base.bedrock, [cap]: null },
+        }),
+      );
+      assert.ok(
+        configSchema.parse({
+          ...f.config,
+          bedrock: { ...base.bedrock, [cap]: null, unlimitedEmergency: true },
+        }),
+      );
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("AWS credential deny rules use home-relative and absolute path forms", () => {
+  const f = fixture();
+  try {
+    const config = configFor(f);
+    const args = ["--settings", JSON.stringify({ sandbox: {} })];
+    constrainBedrockArgs(args, config.bedrock!);
+    const deny = JSON.parse(args[1]!).permissions.deny as string[];
+    assert.ok(deny.includes("Read(~/.aws/**)"));
+    assert.ok(deny.includes("Edit(~/.aws/**)"));
+    assert.ok(deny.some((rule) => /^Read\(\/\/.+\/\.aws\/\*\*\)$/.test(rule)));
+  } finally {
+    f.cleanup();
+  }
 });

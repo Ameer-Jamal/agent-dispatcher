@@ -55,6 +55,17 @@ export const configSchema = z.object({
       maxRunsPerDay: z.number().int().min(1).max(10).nullable().default(1),
       maxRunsPerMonth: z.number().int().min(1).max(30).nullable().default(5),
     })
+    .refine(
+      (b) =>
+        b.unlimitedEmergency ||
+        (b.maxBudgetUsd !== null &&
+          b.maxRunsPerDay !== null &&
+          b.maxRunsPerMonth !== null),
+      {
+        message:
+          "bedrock caps may be null only when unlimitedEmergency is true",
+      },
+    )
     .optional(),
   muse: z
     .object({

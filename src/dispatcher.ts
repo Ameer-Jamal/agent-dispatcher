@@ -351,7 +351,13 @@ export async function runTask(store: Store, config: Config, id: string) {
     try {
       selection = chooseInitial();
     } catch (error) {
-      bedrock = bedrockCandidate(store, config, task.input);
+      bedrock = bedrockCandidate(
+        store,
+        config,
+        task.input,
+        Date.now(),
+        available,
+      );
       if (!bedrock) throw error;
       if (!(await bedrockIdentity(bedrock)))
         throw new Error(
