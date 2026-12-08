@@ -1,11 +1,26 @@
 #!/usr/bin/env node
-import { homedir } from "node:os";
 import { parseArgs } from "node:util";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { stateDir, initialize, loadConfig, Agent, agents } from "./config.js";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import { run, subscriptionEnv } from "./process.js";
+import {
+  quotaDiagnostic,
+  readAccountPlan,
+  recordAccountPlan,
+} from "./doctor-evidence.js";
+import {
+  stateDir,
+  initialize,
+  loadConfig,
+  Agent,
+  agents,
+  taskSchema,
+} from "./config.js";
 import { sessionContext, recoverTasks } from "./coordinator.js";
-import { Store } from "./store.js";
+import { Store, taskDispositions } from "./store.js";
 import { serve, view } from "./mcp.js";
 import { worker, runTask, submit, cancel, health } from "./dispatcher.js";
 import {
@@ -15,15 +30,12 @@ import {
   providerReadiness,
   readinessNote,
 } from "./usage.js";
-import { applyPatch } from "./worktree.js";
-import { run, subscriptionEnv } from "./process.js";
-import {
-  recordAccountPlan,
-  readAccountPlan,
-  quotaDiagnostic,
-} from "./doctor-evidence.js";
+import { applyPatch, taskContinuation } from "./worktree.js";
 import { bedrockIdentity } from "./bedrock.js";
 import { buildReport, renderReport } from "./report.js";
+import { renderReportHtml } from "./report-html.js";
+import { budgetSchema, saveBudget } from "./pacing.js";
+import { previewRoute } from "./routing-preview.js";
 import { MuseRequests, museRequestSchema, museStatus } from "./muse.js";
 import {
   setup,
@@ -33,7 +45,7 @@ import {
   service,
   launchClaude,
 } from "./setup.js";
-const help = `agent-dispatcher 0.1.0-alpha.2\nUsage: agent-dispatcher [--state ABS_PATH] COMMAND\n\nsetup [--root ABS_PATH]  Initialize private config; detect Snooze; preserve defaults\nregister                 Register native MCP and persistent coordinator policies\nunregister               Remove matching MCP entries; retain state\nenable|disable AGENT     Control worker eligibility; preserve other settings\ndoctor                   Check subscription authentication and allowance (no inference)\nbedrock-status           Verify the configured emergency AWS identity (no inference)\nusage-refresh opencode   Read the OpenCode Go allowance (no inference)\nserve [--channel]        Serve stdio MCP; channels require the Claude launcher\nworker [--once]          Run the durable single-worker scheduler\nservice install|start|stop|uninstall\nclaude [--resume UUID]   Launch Claude Code with completion delivery enabled\ndispatch TASK.json       Queue a task (cwd must be an allowed Git root)\nstatus                   Show health, cached usage and recent task summaries\nreport [--json]          Read-only 24h/7d model usage and cached allowance (no task content)\nrecover ABS_CWD          Recover active/unacknowledged workspace work\nget TASK_ID              Read saved task including input and artifacts\ncancel TASK_ID           Stop a task and retain partial work\napply TASK_ID            Apply a completed patch AFTER coordinator review\nmuse-status              Show configured personal Muse transport (no send)\nmuse-send REQUEST.json   Send one idempotent request via a paired Muse Gadget\nmuse-get REQUEST_UUID    Read a saved Muse receipt without resending\nusage-set AGENT.json     Save a manual estimated allowance/cooldown\n--help | --version\n`;
+const help = `agent-dispatcher 0.1.0-alpha.2\nUsage: agent-dispatcher [--state ABS_PATH] COMMAND\n\nsetup [--root ABS_PATH]  Initialize private config; detect Snooze; preserve defaults\nregister                 Register native MCP and persistent coordinator policies\nunregister               Remove matching MCP entries; retain state\nenable|disable AGENT     Control worker eligibility; preserve other settings\ndoctor                   Check subscription authentication and allowance (no inference)\nbedrock-status           Verify the configured emergency AWS identity (no inference)\nusage-refresh opencode   Read the OpenCode Go allowance (no inference)\nserve [--channel]        Serve stdio MCP; channels require the Claude launcher\nworker [--once]          Run the durable single-worker scheduler\nservice install|start|stop|uninstall\nclaude [--resume UUID]   Launch Claude Code with completion delivery enabled\ndispatch TASK.json       Queue a task (cwd must be an allowed Git root)\nstatus                   Show health, cached usage and recent task summaries\nreport [--json|--html|--open]  Read-only usage and allowance across 24h, 7d, 30d, 90d\nroute-preview TASK.json [--urgent-company-work] [--claude-low]  Explain cached routing and emergency criteria\nrecord-outcome TASK_ID KIND  Record accepted, applied, partial_applied, finished_elsewhere, or rejected\nbudget-set FILE.json       Record observed budget windows for quota pacing\nrecover ABS_CWD          Recover active/unacknowledged workspace work\nget TASK_ID              Read saved task including input and artifacts\ncancel TASK_ID           Stop a task and retain partial work\napply TASK_ID [--partial] Apply a reviewed completed or explicitly selected partial patch\nmuse-status              Show configured personal Muse transport (no send)\nmuse-send REQUEST.json   Send one idempotent request via a paired Muse Gadget\nmuse-get REQUEST_UUID    Read a saved Muse receipt without resending\nusage-set AGENT.json     Save a manual estimated allowance/cooldown\n--help | --version\n`;
 async function main() {
   const raw = process.argv.slice(2);
   const stateIndex = raw.indexOf("--state");
@@ -180,15 +192,75 @@ async function main() {
   if (command === "report") {
     const { values } = parseArgs({
       args: raw,
-      options: { json: { type: "boolean", default: false } },
+      options: {
+        json: { type: "boolean" },
+        html: { type: "boolean" },
+        open: { type: "boolean" },
+      },
       strict: true,
     });
+    if ([values.json, values.html, values.open].filter(Boolean).length > 1)
+      throw new Error("Choose one of --json, --html, or --open");
+    if (values.open && !["darwin", "linux"].includes(process.platform))
+      throw new Error(
+        "--open supports macOS and Linux; use --html on this platform",
+      );
     // Read-only: no config initialization, usage refresh or provider calls.
     const store = new Store(state, { readOnly: true });
     try {
-      const report = buildReport(store);
+      const config = loadConfig(state);
+      const now = Date.now();
+      const report = buildReport(store, now, config);
+      if (values.open) {
+        const path = join(
+          mkdtempSync(join(tmpdir(), "dispatcher-report-")),
+          "index.html",
+        );
+        writeFileSync(path, renderReportHtml(report), {
+          mode: 0o600,
+          flag: "wx",
+        });
+        console.log(path);
+        execFileSync(process.platform === "darwin" ? "open" : "xdg-open", [
+          path,
+        ]);
+      } else if (values.html) {
+        console.log(renderReportHtml(report));
+      } else {
+        console.log(
+          values.json ? JSON.stringify(report, null, 2) : renderReport(report),
+        );
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+  if (command === "route-preview") {
+    const { values, positionals } = parseArgs({
+      args: raw,
+      options: {
+        "urgent-company-work": { type: "boolean" },
+        "claude-low": { type: "boolean" },
+      },
+      allowPositionals: true,
+    });
+    if (positionals.length !== 1)
+      throw new Error("Specify route-preview TASK.json");
+    const task = taskSchema.parse(
+      JSON.parse(readFileSync(positionals[0]!, "utf8")),
+    );
+    const store = new Store(state, { readOnly: true });
+    try {
       console.log(
-        values.json ? JSON.stringify(report, null, 2) : renderReport(report),
+        JSON.stringify(
+          previewRoute(store, loadConfig(state), task, {
+            urgentCompanyWork: values["urgent-company-work"] ?? false,
+            claudeLow: values["claude-low"] ?? false,
+          }),
+          null,
+          2,
+        ),
       );
     } finally {
       store.close();
@@ -272,15 +344,38 @@ async function main() {
       case "recover":
         result = recoverTasks(store, { cwd: raw[0] });
         break;
-      case "get":
-        result = store.get(raw[0] ?? "");
+      case "get": {
+        const task = store.get(raw[0] ?? "");
+        result = { ...task, continuation: taskContinuation(task) };
         break;
+      }
       case "cancel":
         result = cancel(store, raw[0] ?? "");
         break;
-      case "apply":
-        result = await applyPatch(store.get(raw[0] ?? ""));
+      case "apply": {
+        const { values, positionals } = parseArgs({
+          args: raw,
+          options: { partial: { type: "boolean" } },
+          allowPositionals: true,
+        });
+        if (positionals.length !== 1)
+          throw new Error("Specify apply TASK_ID [--partial]");
+        const task = store.get(positionals[0]!);
+        result = await applyPatch(task, values.partial);
+        if (result !== "No changes")
+          store.recordDisposition(
+            task.id,
+            values.partial ? "partial_applied" : "applied",
+          );
         break;
+      }
+      case "record-outcome": {
+        const [id, kind] = z
+          .tuple([z.string().uuid(), z.enum(taskDispositions)])
+          .parse(raw);
+        result = store.recordDisposition(id, kind).disposition;
+        break;
+      }
       case "usage-refresh":
         if (raw.length !== 1 || raw[0] !== "opencode")
           throw new Error("Specify usage-refresh opencode");
@@ -301,8 +396,16 @@ async function main() {
       case "run-task":
         await runTask(store, config, raw[0] ?? "");
         return;
+      case "budget-set": {
+        if (raw.length !== 1) throw new Error("Specify budget-set FILE.json");
+        const budget = budgetSchema.parse(
+          JSON.parse(readFileSync(raw[0]!, "utf8")),
+        );
+        saveBudget(store, config, budget);
+        result = { agent: budget.agent, windows: budget.windows.length };
+        break;
+      }
       case "usage-set": {
-        const { z } = await import("zod");
         const data = z
           .object({
             agent: Agent,

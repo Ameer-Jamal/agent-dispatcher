@@ -113,3 +113,5 @@ separate personal Muse destination. They do not create coding-worker tasks.
 `get` returns the full local task record, including its goal. MCP tools return compact views. Task artifacts include `snapshot.json`, `attempt-N.json`, `changes.patch`, `changed-files.txt`, and terminal `result.json`.
 
 If `snooze.codexHistory` points to the local Codex thread-history SQLite database, Dispatcher waits for the originating root turn to finish before queueing a wake. Acknowledgement during the active turn suppresses the wake. If the configured projection is inaccessible, results remain recoverable while the wake waits.
+
+For unsuccessful attempts, `get_task` and `get TASK_ID` expose a `continuation` status. It distinguishes an unstarted task, evidence still being saved, a captured partial patch, and a retained worktree or attempt that needs review. A worker timeout requires evidence review before any follow-up. `apply TASK_ID --partial` is available for a reviewed captured patch from a stopped worker, and does not change the task’s terminal status.

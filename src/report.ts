@@ -1,8 +1,18 @@
 import { join, relative } from "node:path";
+import { openReportHistory } from "./report-history.js";
+import { readAccountPlan } from "./doctor-evidence.js";
 import { parseOutcome } from "./adapters.js";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { Agent, agents } from "./config.js";
-import type { AttemptOutcome, Store, Task, Usage } from "./store.js";
+import { Agent, agents, configSchema, TaskType } from "./config.js";
+import { quotaPacing, type QuotaPacing } from "./pacing.js";
+import { taskDispositions, terminal } from "./store.js";
+import type {
+  AttemptOutcome,
+  Store,
+  Task,
+  TaskDisposition,
+  Usage,
+} from "./store.js";
 
 /**
  * Read-only usage analytics over saved task records. Only closed enums, model identifiers,
@@ -10,7 +20,13 @@ import type { AttemptOutcome, Store, Task, Usage } from "./store.js";
  * text, session IDs and task IDs never appear in the report.
  */
 const HOUR = 3600_000;
-export const reportPeriods = { "24h": 24 * HOUR, "7d": 7 * 24 * HOUR } as const;
+const DAY = 24 * HOUR;
+export const reportPeriods = {
+  "24h": DAY,
+  "7d": 7 * DAY,
+  "30d": 30 * DAY,
+  "90d": 90 * DAY,
+} as const;
 type PeriodName = keyof typeof reportPeriods;
 const outcomes: AttemptOutcome[] = [
   "success",
@@ -19,7 +35,8 @@ const outcomes: AttemptOutcome[] = [
   "permission",
   "failure",
 ];
-type ModelSource = "observed" | "resolved" | "cli_default" | "unknown";
+type ModelSource =
+  "observed" | "resolved" | "native_session" | "cli_default" | "unknown";
 interface AttemptRow {
   agent: Agent;
   provider: string;
@@ -31,6 +48,10 @@ interface AttemptRow {
   durationMs?: number;
   tokens?: number;
   retry: boolean;
+  fallback?: boolean;
+  authFailure?: boolean;
+  timedOut?: boolean;
+  surplusModel?: boolean;
 }
 export interface AttemptGroup {
   agent: Agent;
@@ -39,6 +60,13 @@ export interface AttemptGroup {
   modelSource: ModelSource;
   attempts: number;
   retries: number;
+  fallbacks: number;
+  quota: number;
+  permission: number;
+  auth: number;
+  timedOut: number;
+  surplusModelRuns: number;
+  activeDays: number;
   successes: number;
   blocks: number;
   unavailable: number;
@@ -58,10 +86,17 @@ export interface AssignmentGroup {
   failed: number;
   active: number;
   other: number;
+  preflightBlocks: number;
+  workTypes: Record<
+    "implementation" | "investigation" | "review" | "maintenance" | "unknown",
+    number
+  >;
+  dispositions: Record<TaskDisposition | "unknown", number>;
 }
 export interface PeriodReport {
   since: number;
   tasks: number;
+  activeDays: number;
   assignments: AssignmentGroup[];
   attempts: AttemptGroup[];
   historical: {
@@ -80,10 +115,12 @@ export interface AllowanceReport {
   source: "provider_reported" | "manual_estimate" | "unknown" | "none";
   observedAt: number | null;
   ageSeconds: number | null;
+  freshness: "fresh" | "stale" | "unknown";
   remainingPercent: number | null;
   resetsAt: number | null;
   cooldownUntil: number | null;
-  allowanceIssue?: "credential_rejected" | "unavailable";
+  allowanceIssue?: Usage["allowanceIssue"];
+  account?: ReturnType<typeof readAccountPlan>;
   windows: {
     label: string;
     group?: string;
@@ -95,6 +132,10 @@ export interface AllowanceReport {
 }
 export interface UsageReport {
   generatedAt: number;
+  oldestTaskAt: number | null;
+  codexReservePercent: number;
+  pacingEnabled: boolean;
+  pacing: QuotaPacing;
   note: string;
   periods: Record<PeriodName, PeriodReport>;
   allowance: AllowanceReport[];
@@ -118,6 +159,7 @@ function artifactAttempt(
       tokens?: number;
       authFailure?: boolean;
       timedOut?: boolean;
+      sessionId?: string;
     }
   | undefined {
   // Derived from the task ID, not the stored path, so a report never reads outside state.
@@ -138,6 +180,7 @@ function artifactAttempt(
         model?: unknown;
         tokens?: unknown;
         authFailure?: unknown;
+        sessionId?: unknown;
       };
       stdout?: unknown;
       code?: unknown;
@@ -169,12 +212,22 @@ function artifactAttempt(
           : undefined,
       authFailure: typeof data.outcome?.authFailure === "string",
       timedOut: data.stopReason === "timeout",
+      sessionId:
+        typeof data.outcome?.sessionId === "string"
+          ? data.outcome.sessionId
+          : undefined,
     };
   } catch {
     return undefined;
   }
 }
-function attemptRows(state: string, task: Task, since: number, now: number) {
+function attemptRows(
+  state: string,
+  task: Task,
+  since: number,
+  now: number,
+  history: ReturnType<typeof openReportHistory>,
+) {
   const rows: AttemptRow[] = [];
   let fromArtifacts = 0,
     unattributed = 0;
@@ -207,6 +260,10 @@ function attemptRows(state: string, task: Task, since: number, now: number) {
           ? r.tokens
           : undefined,
       retry: r.attempt > 1,
+      fallback: r.routing === "fallback" || r.routing === "review_retry",
+      authFailure: r.authFailure === true,
+      timedOut: r.stopReason === "timeout",
+      surplusModel: r.surplusModel === true,
     });
   }
   const counted =
@@ -222,17 +279,36 @@ function attemptRows(state: string, task: Task, since: number, now: number) {
     else unattributed++;
     const agent = recovered?.agent;
     if (!agent) continue;
+    const sessionId =
+      recovered.sessionId ??
+      (attempt === task.attempts && agent === task.agent
+        ? task.workerSessionId
+        : undefined);
+    const expectedWorktree = join(state, "tasks", task.id, "worktree");
+    const native =
+      !recovered.model && sessionId && task.worktree === expectedWorktree
+        ? history.lookup(agent, sessionId, expectedWorktree)
+        : undefined;
+    const nativeModel = cleanModel(native?.model);
     rows.push({
       agent,
       provider:
-        recovered.model?.startsWith("opencode-go/") && agent === "opencode"
-          ? "opencode-go"
+        nativeModel && native?.provider
+          ? native.provider
+          : recovered.model?.startsWith("opencode-go/") && agent === "opencode"
+            ? "opencode-go"
+            : "unknown",
+      model: recovered.model ?? nativeModel ?? "unknown",
+      modelSource: recovered.model
+        ? "observed"
+        : nativeModel
+          ? "native_session"
           : "unknown",
-      model: recovered.model ?? "unknown",
-      modelSource: recovered.model ? "observed" : "unknown",
       outcome: recovered.outcome,
       blocked: recovered.outcome === "permission" || !!recovered.authFailure,
       tokens: recovered.tokens,
+      authFailure: recovered.authFailure,
+      timedOut: recovered.timedOut,
       at: task.createdAt,
       retry: attempt > 1,
     });
@@ -246,12 +322,29 @@ function taskBucket(status: Task["status"]) {
   if (status === "queued" || status === "running") return "active";
   return "other";
 }
-export function buildReport(store: Store, now = Date.now()): UsageReport {
+export function buildReport(
+  store: Store,
+  now = Date.now(),
+  policy = configSchema.parse({}),
+): UsageReport {
   const tasks = store.all();
-  const perTask = tasks.map((task) => ({
-    task,
-    ...attemptRows(store.state, task, now - reportPeriods["7d"], now),
-  }));
+  const history = openReportHistory(policy.reportHistory);
+  const perTask = (() => {
+    try {
+      return tasks.map((task) => ({
+        task,
+        ...attemptRows(
+          store.state,
+          task,
+          now - reportPeriods["90d"],
+          now,
+          history,
+        ),
+      }));
+    } finally {
+      history.close();
+    }
+  })();
   const periods = {} as Record<PeriodName, PeriodReport>;
   for (const [name, span] of Object.entries(reportPeriods) as [
     PeriodName,
@@ -259,7 +352,11 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
   ][]) {
     const since = now - span;
     const assignments = new Map<string, AssignmentGroup>();
-    const groups = new Map<string, AttemptGroup & { timed: number[] }>();
+    const groups = new Map<
+      string,
+      AttemptGroup & { timed: number[]; days: Set<number> }
+    >();
+    const activeDays = new Set<number>();
     const historical = {
       tasksWithoutAttemptMetadata: 0,
       attemptsFromArtifacts: 0,
@@ -287,9 +384,35 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
           failed: 0,
           active: 0,
           other: 0,
+          preflightBlocks: 0,
+          workTypes: {
+            implementation: 0,
+            investigation: 0,
+            review: 0,
+            maintenance: 0,
+            unknown: 0,
+          },
+          dispositions: {
+            accepted: 0,
+            applied: 0,
+            partial_applied: 0,
+            finished_elsewhere: 0,
+            rejected: 0,
+            unknown: 0,
+          },
         };
         a.tasks++;
         a[taskBucket(task.status)]++;
+        if (task.status === "blocked" && task.attempts === 0)
+          a.preflightBlocks++;
+        const type = TaskType.safeParse(task.input.taskType);
+        a.workTypes[type.success ? type.data : "unknown"]++;
+        if (terminal(task.status)) {
+          const kind = task.disposition?.kind;
+          a.dispositions[
+            kind && taskDispositions.includes(kind) ? kind : "unknown"
+          ]++;
+        }
         assignments.set(key, a);
         if (legacy) {
           historical.tasksWithoutAttemptMetadata++;
@@ -309,6 +432,14 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
           modelSource: row.modelSource,
           attempts: 0,
           retries: 0,
+          fallbacks: 0,
+          quota: 0,
+          permission: 0,
+          auth: 0,
+          timedOut: 0,
+          surplusModelRuns: 0,
+          activeDays: 0,
+          days: new Set<number>(),
           successes: 0,
           blocks: 0,
           unavailable: 0,
@@ -320,7 +451,16 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
           timed: [],
         };
         g.attempts++;
+        const day = Math.floor(row.at / DAY);
+        g.days.add(day);
+        activeDays.add(day);
         if (row.retry) g.retries++;
+        if (row.fallback) g.fallbacks++;
+        if (row.outcome === "quota") g.quota++;
+        if (row.outcome === "permission") g.permission++;
+        if (row.authFailure) g.auth++;
+        if (row.timedOut) g.timedOut++;
+        if (row.surplusModel) g.surplusModelRuns++;
         if (row.tokens !== undefined) {
           g.totalTokens = (g.totalTokens ?? 0) + row.tokens;
           g.attemptsWithTokens++;
@@ -338,12 +478,14 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
     periods[name] = {
       since,
       tasks: count,
+      activeDays: activeDays.size,
       assignments: [...assignments.values()].sort(
         (a, b) => b.tasks - a.tasks || a.agent.localeCompare(b.agent),
       ),
       attempts: [...groups.values()]
-        .map(({ timed, ...g }) => ({
+        .map(({ timed, days, ...g }) => ({
           ...g,
+          activeDays: days.size,
           meanDurationMs: timed.length
             ? Math.round(timed.reduce((s, d) => s + d, 0) / timed.length)
             : null,
@@ -362,16 +504,31 @@ export function buildReport(store: Store, now = Date.now()): UsageReport {
     allRows.filter(
       (r) => r.agent === agent && r.at >= now - span && r.at <= now,
     ).length;
-  const allowance = agents.map((agent) =>
-    allowanceFor(agent, store.usage(agent), now, {
-      "5h": local(agent, 5 * HOUR),
-      "24h": local(agent, reportPeriods["24h"]),
-      "7d": local(agent, reportPeriods["7d"]),
-    }),
-  );
+  const allowance = agents.map((agent) => ({
+    ...allowanceFor(
+      agent,
+      store.usage(agent),
+      now,
+      {
+        "5h": local(agent, 5 * HOUR),
+        "24h": local(agent, reportPeriods["24h"]),
+        "7d": local(agent, reportPeriods["7d"]),
+      },
+      policy.usageMaxAgeSeconds,
+    ),
+    account: readAccountPlan(store, agent),
+  }));
   return {
     generatedAt: now,
-    note: "Assignments count tasks by final agent; attempts count worker runs. Allowance figures come only from provider-reported or manually estimated usage records; local attempt counts are not quota.",
+    oldestTaskAt: tasks.reduce<number | null>(
+      (oldest, task) =>
+        oldest === null ? task.createdAt : Math.min(oldest, task.createdAt),
+      null,
+    ),
+    codexReservePercent: policy.reservePercent,
+    pacingEnabled: policy.pacing.enabled,
+    pacing: quotaPacing(store, policy, now),
+    note: "Dispatcher history only. Assignments count tasks by final agent. Attempts count worker runs, and active days use UTC. Older records may lack model, routing, or coordinator outcomes. Allowance figures are independent of local attempt counts.",
     periods,
     allowance,
   };
@@ -392,6 +549,7 @@ function allowanceFor(
   u: Usage | undefined,
   now: number,
   localAttempts: AllowanceReport["localAttempts"],
+  maxAgeSeconds: number,
 ): AllowanceReport {
   const observedAt = finite(u?.observedAt);
   const cooldown = finite(u?.blockedUntil);
@@ -410,13 +568,16 @@ function allowanceFor(
       observedAt === null
         ? null
         : Math.max(0, Math.round((now - observedAt) / 1000)),
+    freshness:
+      !u || u.quality === "unknown" || observedAt === null || observedAt > now
+        ? "unknown"
+        : now - observedAt <= maxAgeSeconds * 1000
+          ? "fresh"
+          : "stale",
     remainingPercent: finite(u?.remainingPercent),
     resetsAt: finite(u?.resetsAt),
     cooldownUntil: cooldown !== null && cooldown > now ? cooldown : null,
-    ...(u?.allowanceIssue === "credential_rejected" ||
-    u?.allowanceIssue === "unavailable"
-      ? { allowanceIssue: u.allowanceIssue }
-      : {}),
+    ...(u?.allowanceIssue ? { allowanceIssue: u.allowanceIssue } : {}),
     // Windows are only ever provider-reported; manual estimates carry none.
     windows: (u?.quality === "measured" && Array.isArray(u.windows)
       ? u.windows
@@ -464,6 +625,13 @@ export function renderReport(report: UsageReport) {
           "failed",
           "active",
           "other",
+          "preflight",
+          "accepted",
+          "applied",
+          "partial applied",
+          "finished elsewhere",
+          "rejected",
+          "unknown review",
         ],
         p.assignments.map((a) => [
           a.agent,
@@ -474,6 +642,13 @@ export function renderReport(report: UsageReport) {
           a.failed,
           a.active,
           a.other,
+          a.preflightBlocks,
+          a.dispositions.accepted,
+          a.dispositions.applied,
+          a.dispositions.partial_applied,
+          a.dispositions.finished_elsewhere,
+          a.dispositions.rejected,
+          a.dispositions.unknown,
         ]),
       ),
       "Attempts (worker runs by model):",
@@ -485,6 +660,12 @@ export function renderReport(report: UsageReport) {
           "model source",
           "attempts",
           "retries",
+          "fallbacks",
+          "quota",
+          "permission",
+          "auth",
+          "timeouts",
+          "active days",
           "success",
           "blocked",
           "unavailable",
@@ -501,6 +682,12 @@ export function renderReport(report: UsageReport) {
           g.modelSource,
           g.attempts,
           g.retries,
+          g.fallbacks,
+          g.quota,
+          g.permission,
+          g.auth,
+          g.timedOut,
+          g.activeDays,
           g.successes,
           g.blocks,
           g.unavailable,
@@ -522,7 +709,7 @@ export function renderReport(report: UsageReport) {
   }
   out.push(
     "",
-    "== Current allowance (provider-reported unless marked) ==",
+    `== Current allowance (Codex worker reserve ${report.codexReservePercent}%) ==`,
     table(
       [
         "agent",
@@ -542,6 +729,21 @@ export function renderReport(report: UsageReport) {
         iso(a.resetsAt),
         iso(a.cooldownUntil),
       ]),
+    ),
+    `Quota pacing (${report.pacingEnabled ? "enabled" : "preview"}):`,
+    table(
+      ["agent", "window", "source", "% left", "% target", "resets", "status"],
+      agents.flatMap((agent) =>
+        report.pacing[agent].windows.map((w) => [
+          agent,
+          w.name,
+          w.source,
+          w.remainingPercent.toFixed(1),
+          w.targetPercent ?? "unknown",
+          iso(w.resetsAt),
+          w.status,
+        ]),
+      ),
     ),
     "Provider-reported windows:",
     table(

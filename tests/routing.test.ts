@@ -202,3 +202,23 @@ test("an explicit request for a non-Codex worker ignores stale exhaustion", () =
     "claude",
   );
 });
+
+test("an explicit Claude-low signal skips Claude during automatic routing", () => {
+  const options = configSchema.parse({
+    agents: { opencode: { enabled: true } },
+  });
+  const emergency = {
+    ...input,
+    bedrockEmergency: { companyWork: true as const, claudeLow: true },
+  };
+  const available = { claude: true, opencode: true };
+  assert.equal(route(emergency, options, {}, available).agent, "opencode");
+  assert.throws(
+    () => route(emergency, options, {}, { claude: true }),
+    /No eligible/,
+  );
+  assert.equal(
+    route({ ...emergency, prefer: "claude" }, options, {}, available).agent,
+    "claude",
+  );
+});

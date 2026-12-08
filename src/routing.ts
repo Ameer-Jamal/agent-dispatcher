@@ -1,4 +1,5 @@
 import type { Agent, Config, TaskInput } from "./config.js";
+import type { QuotaPacing } from "./pacing.js";
 import type { Usage } from "./store.js";
 
 /**
@@ -30,14 +31,20 @@ export function route(
   usage: Partial<Record<Agent, Usage>>,
   available: Partial<Record<Agent, boolean>>,
   excluded: Agent[] = [],
+  now = Date.now(),
+  pacing?: QuotaPacing,
 ): { agent: Agent; reason: string } {
-  const now = Date.now();
   const taskType = input.taskType ?? "implementation";
   const maxAgeMs = config.usageMaxAgeSeconds * 1000;
+  const pace = (agent: Agent) =>
+    config.pacing.enabled ? pacing?.[agent] : undefined;
+  const claudeLow = !input.prefer && input.bedrockEmergency?.claudeLow === true;
   const eligible = (agent: Agent) =>
     config.agents[agent].enabled &&
     available[agent] &&
     !excluded.includes(agent) &&
+    !(agent === "claude" && claudeLow) &&
+    pace(agent)?.status !== "exhausted" &&
     !measuredExhausted(agent, usage[agent], now, maxAgeMs) &&
     !(usage[agent]?.blockedUntil && usage[agent]!.blockedUntil! > now);
   const codexSafe = () => {
@@ -64,14 +71,25 @@ export function route(
       agent: "codex",
       reason: `Capability advantage: ${input.capabilityReason}`,
     };
-  for (const agent of config.routing[taskType]) {
-    if (agent === "codex" && !codexSafe()) continue;
-    if (!eligible(agent)) continue;
+  const candidates = config.routing[taskType].filter(
+    (agent) => eligible(agent) && (agent !== "codex" || codexSafe()),
+  );
+  const agent =
+    candidates.find((candidate) => {
+      const assessment = pace(candidate);
+      return (
+        assessment?.status !== "conserve" &&
+        !(
+          assessment?.status === "unknown" &&
+          assessment.windows.some((w) => w.source === "manual")
+        )
+      );
+    }) ?? candidates[0];
+  if (agent)
     return {
       agent,
-      reason: `${taskType} preference: ${agent}; Codex conversation reserve protected`,
+      reason: `${taskType} preference: ${agent}; Codex conversation reserve protected${agent !== candidates[0] ? "; deferred an over-pace pool" : ""}`,
     };
-  }
   throw new Error(
     "No eligible subscription worker: Codex reserve/unknown allowance or worker authentication prevents dispatch",
   );

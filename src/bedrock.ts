@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
 import type { Config, TaskInput } from "./config.js";
 import { run, subscriptionEnv } from "./process.js";
 import type { Store, Usage } from "./store.js";
@@ -16,7 +17,42 @@ export function activeQuotaCooldown(usage: Usage | undefined, now: number) {
   );
 }
 
-/** The caller must already have ruled out the normal subscription routing paths. */
+export function bedrockBlocker(
+  store: Store,
+  config: Config,
+  task: TaskInput,
+  now: number,
+  available?: Partial<Record<string, boolean>>,
+) {
+  if (!task.bedrockEmergency)
+    return "Urgent company work must be explicitly authorized.";
+  if (task.prefer)
+    return "An explicit worker choice disables automatic fallback.";
+  if (task.taskType === "maintenance")
+    return "Routine maintenance stays on subscription workers.";
+  if (task.requiredAccess?.length)
+    return "The task requires coordinator-only access.";
+  const codex = store.usage("codex");
+  const measuredLow =
+    codex?.pool === config.agents.codex.pool &&
+    codex.quality === "measured" &&
+    codex.observedAt <= now &&
+    now - codex.observedAt <= config.usageMaxAgeSeconds * 1000 &&
+    codex.remainingPercent !== undefined &&
+    codex.remainingPercent <= config.reservePercent;
+  const inCooldown = [codex, store.usage("claude")].some(
+    (usage) =>
+      usage &&
+      usage.pool === config.agents[usage.agent].pool &&
+      activeQuotaCooldown(usage, now),
+  );
+  const claudeLow =
+    task.bedrockEmergency.claudeLow === true && available?.claude === true;
+  if (!measuredLow && !inCooldown && !claudeLow)
+    return "No fresh reserve warning, active quota cooldown, or signed-in Claude-low signal.";
+}
+
+/** The caller first tries eligible subscription routes. */
 export function bedrockCandidate(
   store: Store,
   config: Config,
@@ -25,28 +61,19 @@ export function bedrockCandidate(
   available?: Partial<Record<string, boolean>>,
 ) {
   if (
-    !config.bedrock?.enabled ||
-    !task.bedrockEmergency ||
-    task.prefer ||
-    task.taskType === "maintenance" ||
-    task.requiredAccess?.length
+    config.bedrock?.enabled &&
+    !bedrockBlocker(store, config, task, now, available)
   )
-    return undefined;
-  const codex = store.usage("codex");
-  const measuredLow =
-    codex?.quality === "measured" &&
-    codex.observedAt <= now &&
-    now - codex.observedAt <= config.usageMaxAgeSeconds * 1000 &&
-    codex.remainingPercent !== undefined &&
-    codex.remainingPercent <= config.reservePercent;
-  const inCooldown = [codex, store.usage("claude")].some((usage) =>
-    activeQuotaCooldown(usage, now),
-  );
-  // claudeLow is a coordinator claim, so it only counts while Claude is signed in;
-  // a logged-out or unavailable Claude must never authorize billed Bedrock runs.
-  const claudeLow =
-    task.bedrockEmergency.claudeLow === true && available?.claude === true;
-  return measuredLow || inCooldown || claudeLow ? config.bedrock : undefined;
+    return config.bedrock;
+}
+
+const credentialVariables = [
+  "AWS_CONFIG_FILE",
+  "AWS_SHARED_CREDENTIALS_FILE",
+] as const;
+
+function awsPath(value: string) {
+  return resolve(value.replace(/^~(?=\/)/, homedir()));
 }
 
 export function bedrockEnv(config: BedrockConfig): NodeJS.ProcessEnv {
@@ -57,12 +84,8 @@ export function bedrockEnv(config: BedrockConfig): NodeJS.ProcessEnv {
   }
   // Keep non-secret AWS CLI location settings that subscriptionEnv strips, and make
   // the AWS CLI findable from a service with a minimal PATH.
-  for (const key of [
-    "AWS_CONFIG_FILE",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_CA_BUNDLE",
-  ])
-    if (process.env[key]) env[key] = process.env[key];
+  for (const key of [...credentialVariables, "AWS_CA_BUNDLE"])
+    if (process.env[key]) env[key] = awsPath(process.env[key]!);
   const extraPath = ["/opt/homebrew/bin", "/usr/local/bin"].filter(
     (dir) => !(env.PATH ?? "").split(":").includes(dir),
   );
@@ -115,21 +138,43 @@ export function constrainBedrockArgs(args: string[], config: BedrockConfig) {
   const shellArg = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
   settings.awsCredentialExport = `${shellArg(config.awsCommand)} --profile ${shellArg(config.profile)} configure export-credentials --format process`;
   const credentials = join(homedir(), ".aws");
+  let resolvedHome = credentials;
+  try {
+    resolvedHome = realpathSync(credentials);
+  } catch {
+    /* No default directory yet. */
+  }
+  const paths = new Set([
+    credentials,
+    ...credentialVariables.flatMap((key) =>
+      process.env[key] ? [awsPath(process.env[key]!)] : [],
+    ),
+  ]);
+  for (const path of [...paths]) {
+    try {
+      paths.add(realpathSync(path));
+    } catch {
+      /* Keep protection for the configured path. */
+    }
+  }
   settings.sandbox.filesystem = {
-    denyRead: [credentials],
-    denyWrite: [credentials],
+    denyRead: [...paths],
+    denyWrite: [...paths],
   };
+  const deny = [...paths].flatMap((path) => {
+    const rules = [`Read(/${path})`, `Edit(/${path})`];
+    if (path === credentials || path === resolvedHome)
+      rules.push(`Read(/${path}/**)`, `Edit(/${path}/**)`);
+    return rules;
+  });
   settings.permissions = {
     deny: [
       "Bash(aws *)",
       "Agent",
       "Task",
-      // "~/" is home-relative and "//" is filesystem-absolute; a single leading "/"
-      // would be project-relative and match nothing.
       "Read(~/.aws/**)",
       "Edit(~/.aws/**)",
-      `Read(/${credentials}/**)`,
-      `Edit(/${credentials}/**)`,
+      ...deny,
     ],
   };
   args[settingsIndex] = JSON.stringify(settings);

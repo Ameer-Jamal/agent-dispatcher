@@ -23,6 +23,7 @@ import {
   ACK_GRACE_MS,
 } from "../src/dispatcher.js";
 import { view } from "../src/mcp.js";
+import { applyPatch, taskContinuation } from "../src/worktree.js";
 import { identity } from "../src/process.js";
 import {
   workerCommand,
@@ -1230,6 +1231,33 @@ test("service stops a runner that overruns its deadline through the cancellation
     await exited;
   } finally {
     runner.kill("SIGKILL");
+    f.cleanup();
+  }
+});
+
+test("maintenance timeout saves partial work without retry and requires explicit partial apply", async () => {
+  const f = fixture("partial-slow");
+  try {
+    const config = { ...f.config, maintenanceTimeoutSeconds: 1 };
+    const job = submit(f.store, config, {
+      ...f.input,
+      taskType: "maintenance",
+    });
+    f.store.update(job.id, { status: "running" });
+    await runTask(f.store, config, job.id);
+    const result = f.store.get(job.id);
+    assert.equal(result.status, "failed");
+    assert.equal(result.attempts, 1);
+    assert.equal(result.attemptLog?.[0]?.stopReason, "timeout");
+    assert.equal(taskContinuation(result)?.status, "review_partial_patch");
+    assert.equal(existsSync(join(f.repo, "worker.txt")), false);
+    await assert.rejects(applyPatch(result), /Only completed/);
+    await applyPatch(result, true);
+    assert.equal(f.read("worker.txt"), "partial work\n");
+    const updated = f.store.recordDisposition(result.id, "partial_applied");
+    assert.equal(updated.status, "failed");
+    assert.equal(updated.disposition?.kind, "partial_applied");
+  } finally {
     f.cleanup();
   }
 });

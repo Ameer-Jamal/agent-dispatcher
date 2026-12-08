@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { chmodSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import type { QuotaPacing } from "./pacing.js";
 import {
   privateDir,
   taskSchema,
@@ -82,6 +83,8 @@ export interface AttemptRecord {
   modelFallback?: { from: string; reason: "model_rejected" };
   stopReason?: "timeout" | "cancelled" | "other";
   routing: RoutingCategory;
+  pacingStatus?: QuotaPacing[Agent]["status"];
+  surplusModel?: boolean;
   /** Cached allowance state the router saw when the attempt started. */
   usageAtStart: {
     quality: Usage["quality"] | "none";
@@ -91,6 +94,15 @@ export interface AttemptRecord {
     blocked?: boolean;
   };
 }
+export const taskDispositions = [
+  "accepted",
+  "applied",
+  "partial_applied",
+  "finished_elsewhere",
+  "rejected",
+] as const;
+export type TaskDisposition = (typeof taskDispositions)[number];
+
 export interface Task {
   id: string;
   input: TaskInput;
@@ -118,6 +130,7 @@ export interface Task {
   finishedAt?: number;
   /** Per-attempt analytics metadata; absent on records written before it existed. */
   attemptLog?: AttemptRecord[];
+  disposition?: { kind: TaskDisposition; recordedAt: number };
 }
 export interface Usage {
   agent: Agent;
@@ -234,6 +247,25 @@ export class Store {
       this.db.exec("ROLLBACK");
       throw e;
     }
+  }
+  recordDisposition(id: string, kind: TaskDisposition): Task {
+    const task = this.transition(
+      id,
+      (current) =>
+        terminal(current.status) &&
+        ((kind !== "accepted" && kind !== "applied") ||
+          current.status === "completed") &&
+        (kind !== "partial_applied" || current.status !== "completed") &&
+        (current.disposition?.kind !== "applied" || kind === "applied") &&
+        (current.disposition?.kind !== "partial_applied" ||
+          kind === "partial_applied") &&
+        current.disposition?.kind !== kind,
+      { disposition: { kind, recordedAt: Date.now() } },
+    );
+    if (task) return task;
+    const current = this.get(id);
+    if (current.disposition?.kind === kind) return current;
+    throw new Error("Disposition requires a compatible terminal task");
   }
   // Atomic compare-and-set so a concurrent cancel or expiry is never overwritten.
   transition(

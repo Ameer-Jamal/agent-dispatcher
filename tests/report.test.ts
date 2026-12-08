@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
@@ -14,8 +15,10 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Store, type AttemptRecord, type Task } from "../src/store.js";
 import { buildReport, renderReport } from "../src/report.js";
+import { renderReportHtml } from "../src/report-html.js";
+import { previewRoute } from "../src/routing-preview.js";
 import { parseOutcome } from "../src/adapters.js";
-import { privateDir } from "../src/config.js";
+import { configSchema, privateDir, taskSchema } from "../src/config.js";
 
 const NOW = Date.parse("2026-11-25T12:00:00Z");
 const HOUR = 3600_000;
@@ -381,6 +384,103 @@ test("report CLI is read-only and renders no private task content", () => {
   }
 });
 
+test("longer periods count jobs once and keep coordinator outcomes independent of delivery", () => {
+  const f = fixture();
+  try {
+    const task = seed(f.store, {
+      createdAt: NOW - 55 * 24 * HOUR,
+      agent: "opencode",
+    });
+    const missing = seed(f.store, {
+      createdAt: NOW - 55 * 24 * HOUR,
+      agent: "opencode",
+    });
+    f.store.recordDisposition(task.id, "accepted");
+    const first = f.store.recordDisposition(task.id, "applied");
+    assert.deepEqual(
+      f.store.recordDisposition(task.id, "applied").disposition,
+      first.disposition,
+    );
+    assert.throws(() => f.store.recordDisposition(task.id, "rejected"));
+    const blocked = seed(f.store, { createdAt: NOW - HOUR, status: "blocked" });
+    assert.throws(() => f.store.recordDisposition(blocked.id, "accepted"));
+    f.store.recordDisposition(blocked.id, "finished_elsewhere");
+
+    const report = buildReport(f.store, NOW);
+    assert.equal(report.periods["90d"].tasks, report.periods["30d"].tasks + 2);
+    const openCode = report.periods["90d"].assignments.find(
+      (g) => g.agent === "opencode",
+    );
+    assert.equal(openCode?.dispositions.applied, 1);
+    assert.equal(openCode?.dispositions.unknown, 2);
+    const day = report.periods["24h"];
+    assert.equal(day.activeDays, 1);
+    assert.equal(day.attempts.find((g) => g.agent === "codex")?.fallbacks, 1);
+    assert.equal(day.attempts.find((g) => g.agent === "claude")?.quota, 1);
+    assert.equal(
+      day.assignments.find((g) => g.agent === "unassigned")?.preflightBlocks,
+      1,
+    );
+    const html = renderReportHtml(report);
+    assert.match(html, /90d/);
+    assertNoPrivateContent(html, [task.id, missing.id]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("emergency preview requires credible pressure and an unavailable subscription route", () => {
+  const f = fixture();
+  try {
+    const config = configSchema.parse({});
+    const task = taskSchema.parse({
+      cwd: SECRET.cwd,
+      goal: SECRET.goal,
+      capabilityReason: SECRET.capabilityReason,
+      idempotencyKey: "emergency-preview",
+    });
+    const request = { urgentCompanyWork: true, claudeLow: false };
+    // Cached 40% Codex and a manual Claude estimate are insufficient.
+    assert.equal(
+      previewRoute(f.store, config, task, request, NOW).bedrock
+        .worthConsidering,
+      false,
+    );
+    f.store.setUsage({
+      agent: "codex",
+      pool: "chatgpt-primary",
+      quality: "measured",
+      observedAt: NOW,
+      remainingPercent: 25,
+    });
+    const stressed = previewRoute(f.store, config, task, request, NOW);
+    assert.equal(stressed.bedrock.mode, "preview_only");
+    assert.equal(stressed.bedrock.worthConsidering, true);
+    assert.equal(
+      previewRoute(f.store, config, task, request, NOW + HOUR).bedrock
+        .worthConsidering,
+      false,
+    );
+    assert.equal(
+      previewRoute(
+        f.store,
+        config,
+        { ...task, requiredAccess: ["connected_tools"] },
+        request,
+        NOW,
+      ).bedrock.worthConsidering,
+      false,
+    );
+    f.store.setMeta("auth:claude", "true");
+    const alternative = previewRoute(f.store, config, task, request, NOW);
+    assert.equal(alternative.liveAgent, "claude");
+    assert.equal(alternative.bedrock.worthConsidering, false);
+    assertNoPrivateContent(JSON.stringify(alternative), []);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("observed model comes only from unambiguous structured provider output", () => {
   const ok = { code: 0, stderr: "" };
   const done = "Done\nDISPATCHER_STATUS: completed";
@@ -472,6 +572,58 @@ test("legacy model recovery uses structured event fields and keeps private outpu
     assert.equal(row?.totalTokens, 12);
     assert.equal(row?.provider, "unknown");
     assertNoPrivateContent(JSON.stringify(report), [record.id]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("legacy report only joins an exact native session and matching worker checkout", () => {
+  const f = fixture();
+  try {
+    const task = seed(f.store, {
+      createdAt: NOW - HOUR,
+      agent: "codex",
+      attempts: 1,
+    });
+    const artifact = privateDir(join(f.state, "tasks", task.id));
+    const worktree = join(artifact, "worktree");
+    f.store.update(task.id, { worktree, workerSessionId: SECRET.session });
+    writeFileSync(
+      join(artifact, "attempt-1.json"),
+      JSON.stringify({ agent: "codex", outcome: { kind: "success" } }),
+    );
+    const path = join(f.root, "native.sqlite");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "CREATE TABLE threads (id TEXT, cwd TEXT, source TEXT, model TEXT)",
+      );
+      const insert = db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?)");
+      insert.run(SECRET.session, SECRET.cwd, "exec", "wrong-worktree-model");
+      insert.run(SECRET.session, worktree, "vscode", "direct-use-model");
+      insert.run(SECRET.session, worktree, "exec", "gpt-6-astra");
+    } finally {
+      db.close();
+    }
+
+    const report = buildReport(
+      f.store,
+      NOW,
+      configSchema.parse({ reportHistory: { codex: path } }),
+    );
+    const row = report.periods["24h"].attempts.find(
+      (attempt) => attempt.model === "gpt-6-astra",
+    );
+    assert.equal(row?.modelSource, "native_session");
+    assert.equal(row?.provider, "unknown");
+    assert.doesNotMatch(
+      JSON.stringify(report),
+      /wrong-worktree-model|direct-use-model/,
+    );
+    const html = renderReportHtml(report);
+    assert.match(html, /Matched CLI session/);
+    assert.match(html, /Data coverage/);
+    assertNoPrivateContent(html, [task.id]);
   } finally {
     f.cleanup();
   }

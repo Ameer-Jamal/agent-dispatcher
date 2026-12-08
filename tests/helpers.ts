@@ -41,6 +41,7 @@ if(args[0]==='app-server'){
 }else if(args[0]==='events'){console.log(JSON.stringify([{job_id:'snooze-fixture',delivery:'queued'}]));
 }else{
  process.stdin.resume();process.stdin.on('end',()=>{
+ if(mode==='partial-slow'){fs.writeFileSync('worker.txt','partial work\\n');setTimeout(()=>{},30000);return;}
  if(mode==='slow'){setTimeout(()=>console.log(JSON.stringify({result:'Done',session_id:'session'})),30000);return;}
  const codex=args[0]==='exec';
  if(mode.startsWith('model-')){

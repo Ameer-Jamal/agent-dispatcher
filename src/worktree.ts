@@ -10,8 +10,9 @@ import {
 } from "node:fs";
 import { join, relative, isAbsolute, resolve, delimiter, sep } from "node:path";
 import { spawnSync } from "node:child_process";
-import { run, subscriptionEnv } from "./process.js";
+import { run, sameProcess, subscriptionEnv } from "./process.js";
 import { privateDir, type Config, type TaskInput } from "./config.js";
+import { terminal, type Task } from "./store.js";
 async function git(
   cwd: string,
   args: string[],
@@ -284,16 +285,65 @@ export async function reviewCheckoutUnchanged(
     return false;
   }
 }
-export async function applyPatch(task: {
-  input: TaskInput;
-  artifactDir?: string;
-  status: string;
-}) {
-  if (task.status !== "completed" || !task.artifactDir)
+type ArtifactTask = Pick<
+  Task,
+  | "status"
+  | "runnerPid"
+  | "runnerIdentity"
+  | "workerPid"
+  | "workerIdentity"
+  | "artifactDir"
+  | "worktree"
+> &
+  Partial<Pick<Task, "attempts">>;
+
+export function savingArtifacts(task: ArtifactTask) {
+  return (
+    terminal(task.status) &&
+    task.status !== "completed" &&
+    (sameProcess(task.runnerPid, task.runnerIdentity) ||
+      sameProcess(task.workerPid, task.workerIdentity))
+  );
+}
+
+export function taskContinuation(task: ArtifactTask) {
+  if (!terminal(task.status) || task.status === "completed") return;
+  if (!task.attempts) return { status: "no_worker_attempt" };
+  if (savingArtifacts(task)) return { status: "saving_artifacts" };
+  const patch = task.artifactDir
+    ? join(task.artifactDir, "changes.patch")
+    : undefined;
+  if (patch) {
+    try {
+      const stat = statSync(patch);
+      if (stat.isFile() && stat.size > 0)
+        return { status: "review_partial_patch", patch };
+    } catch {
+      // The runner may have stopped before it could capture its patch.
+    }
+  }
+  return {
+    status: "review_retained_evidence",
+    worktree: task.worktree,
+    artifacts: task.artifactDir,
+  };
+}
+
+export async function applyPatch(
+  task: ArtifactTask & Pick<Task, "input">,
+  partial = false,
+) {
+  if (partial) {
+    if (taskContinuation(task)?.status !== "review_partial_patch")
+      throw new Error(
+        "Partial apply requires captured changes from a stopped worker.",
+      );
+  } else if (task.status !== "completed" || !task.artifactDir) {
     throw new Error(
       "Only completed task patches can be applied after coordinator review",
     );
-  const patch = readFileSync(join(task.artifactDir, "changes.patch"), "utf8");
+  }
+  const patch = readFileSync(join(task.artifactDir!, "changes.patch"), "utf8");
   if (!patch) return "No changes";
   await git(
     task.input.cwd,
@@ -302,5 +352,7 @@ export async function applyPatch(task: {
     patch,
   );
   await git(task.input.cwd, ["apply", "--binary", "-"], undefined, patch);
-  return "Applied reviewed patch to working tree; index unchanged";
+  return partial
+    ? "Applied reviewed partial patch to working tree; task remains incomplete"
+    : "Applied reviewed patch to working tree; index unchanged";
 }

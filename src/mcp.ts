@@ -14,6 +14,7 @@ import {
   readinessNote,
   subscriptionAuthenticated,
 } from "./usage.js";
+import { savingArtifacts, taskContinuation } from "./worktree.js";
 import { MuseRequests, museRequestSchema, museStatus } from "./muse.js";
 import {
   coordinatorInstructions,
@@ -34,6 +35,7 @@ export function view(task: Task) {
     workerSessionId: task.workerSessionId,
     permissionDenialsObserved: task.permissionDenialsObserved,
     needsInput: task.needsInput,
+    continuation: taskContinuation(task),
     artifacts: task.artifactDir,
     patch: task.artifactDir ? `${task.artifactDir}/changes.patch` : undefined,
     createdAt: task.createdAt,
@@ -214,6 +216,7 @@ export async function serve(state: string, channel = false) {
           for (const task of store.all()) {
             if (
               !terminal(task.status) ||
+              savingArtifacts(task) ||
               task.input.origin?.client !== "claude" ||
               task.input.origin.sessionId !== boundOrigin?.sessionId ||
               !["pending", "inbox"].includes(task.delivery)
@@ -224,7 +227,7 @@ export async function serve(state: string, channel = false) {
               await server.notification({
                 method: "notifications/claude/channel",
                 params: {
-                  content: `Dispatcher task ${task.id} finished with status ${task.status}. Call get_task with taskId and acknowledge:true. Review evidence and patch before applying; respond in this conversation.${task.needsInput ? ` It needs coordinator input (permission, action ${task.needsInput.action}): follow get_task needsInput and never approve or replay the denied operation automatically.` : ""}`,
+                  content: `Dispatcher task ${task.id} finished with status ${task.status}. Call get_task with taskId and acknowledge:true. Inspect the continuation and saved artifacts before doing any remaining work; respond in this conversation.${task.needsInput ? ` It needs coordinator input (permission, action ${task.needsInput.action}): follow get_task needsInput and never approve or replay the denied operation automatically.` : ""}`,
                   meta: {
                     task_id: task.id,
                     receiver: receiverId,
@@ -237,9 +240,13 @@ export async function serve(state: string, channel = false) {
                   },
                 },
               });
-              store.update(task.id, { delivery: "delivered" });
+              store.transition(task.id, (t) => t.delivery === "sending", {
+                delivery: "delivered",
+              });
             } catch {
-              store.update(task.id, { delivery: "unknown" });
+              store.transition(task.id, (t) => t.delivery === "sending", {
+                delivery: "unknown",
+              });
             }
           }
         })().finally(() => {

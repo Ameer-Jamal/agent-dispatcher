@@ -34,6 +34,7 @@ const workerConfig = (
     .object({
       command: z.string().default(command),
       model: model ? z.string().default(model) : z.string().optional(),
+      surplusModel: z.string().min(1).max(200).optional(),
       pool: z.string().default(pool),
       enabled: z.boolean().default(enabled),
     })
@@ -82,8 +83,16 @@ export const configSchema = z.object({
   reportHistory: z
     .object({ codex: z.string().optional(), opencode: z.string().optional() })
     .optional(),
+  pacing: z
+    .object({
+      enabled: z.boolean().default(false),
+      tolerancePercent: z.number().min(0).max(25).default(5),
+      manualMaxAgeSeconds: z.number().int().positive().default(86_400),
+    })
+    .prefault({}),
   usageMaxAgeSeconds: z.number().int().min(60).default(180),
   timeoutSeconds: z.number().int().min(10).max(14400).default(1800),
+  maintenanceTimeoutSeconds: z.number().int().min(10).max(14400).default(300),
   maxOutputBytes: z.number().int().min(1024).max(50_000_000).default(2_000_000),
   allowedRoots: z.array(z.string()).default([]),
   agents: z

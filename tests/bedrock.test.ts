@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   bedrockCandidate,
@@ -228,6 +233,33 @@ test("AWS credential deny rules use home-relative and absolute path forms", () =
     assert.ok(deny.includes("Edit(~/.aws/**)"));
     assert.ok(deny.some((rule) => /^Read\(\/\/.+\/\.aws\/\*\*\)$/.test(rule)));
   } finally {
+    f.cleanup();
+  }
+});
+
+test("Bedrock protects a custom AWS credentials file and its resolved target", () => {
+  const f = fixture();
+  const previous = process.env.AWS_SHARED_CREDENTIALS_FILE;
+  try {
+    const file = join(f.root, "credentials");
+    const alias = join(f.root, "credential-alias");
+    writeFileSync(file, "");
+    symlinkSync(file, alias);
+    process.env.AWS_SHARED_CREDENTIALS_FILE = alias;
+    const config = configFor(f).bedrock!;
+    const args = ["--settings", '{"sandbox":{"enabled":true}}'];
+    constrainBedrockArgs(args, config);
+    assert.equal(bedrockEnv(config).AWS_SHARED_CREDENTIALS_FILE, alias);
+    const settings = JSON.parse(args[1]!);
+    for (const path of [alias, realpathSync(file)]) {
+      assert.ok(settings.sandbox.filesystem.denyRead.includes(path));
+      assert.ok(settings.sandbox.filesystem.denyWrite.includes(path));
+      assert.ok(settings.permissions.deny.includes(`Read(/${path})`));
+      assert.ok(settings.permissions.deny.includes(`Edit(/${path})`));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AWS_SHARED_CREDENTIALS_FILE;
+    else process.env.AWS_SHARED_CREDENTIALS_FILE = previous;
     f.cleanup();
   }
 });
