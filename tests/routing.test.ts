@@ -112,3 +112,93 @@ test("minimum headroom across primary and secondary pools governs reserve", () =
   assert.equal(u.resetsAt, 200000);
   assert.throws(() => parseLimits({}, "p"), /no measured/);
 });
+const stale = config.usageMaxAgeSeconds * 1000 + 60000;
+test("fresh measured exhaustion still blocks a worker", () => {
+  const claude: Usage = {
+    agent: "claude",
+    pool: "claude-primary",
+    quality: "measured",
+    observedAt: Date.now(),
+    remainingPercent: 0,
+  };
+  assert.throws(
+    () => route(input, config, { claude }, { codex: false, claude: true }),
+    /No eligible/,
+  );
+});
+test("stale measured exhaustion is unknown eligibility outside Codex", () => {
+  const claude: Usage = {
+    agent: "claude",
+    pool: "claude-primary",
+    quality: "measured",
+    observedAt: Date.now() - stale,
+    remainingPercent: 0,
+  };
+  assert.equal(
+    route(input, config, { claude }, { codex: false, claude: true }).agent,
+    "claude",
+  );
+});
+test("an active cooldown excludes a worker even when the measurement is stale", () => {
+  const claude: Usage = {
+    agent: "claude",
+    pool: "claude-primary",
+    quality: "measured",
+    observedAt: Date.now() - stale,
+    remainingPercent: 0,
+    blockedUntil: Date.now() + 60000,
+  };
+  assert.throws(
+    () => route(input, config, { claude }, { codex: false, claude: true }),
+    /No eligible/,
+  );
+});
+test("Codex keeps the strict reserve for stale exhaustion and explicit requests", () => {
+  const exhausted: Usage = {
+    agent: "codex",
+    pool: "chatgpt-primary",
+    quality: "measured",
+    observedAt: Date.now() - stale,
+    remainingPercent: 0,
+  };
+  // Automatic routing still needs fresh headroom above the reserve.
+  assert.throws(
+    () =>
+      route(
+        input,
+        config,
+        { codex: exhausted },
+        { codex: true, claude: false },
+      ),
+    /No eligible/,
+  );
+  // An explicit request never bypasses a recorded exhaustion.
+  assert.throws(
+    () =>
+      route(
+        { ...input, prefer: "codex" },
+        config,
+        { codex: exhausted },
+        { codex: true, claude: true },
+      ),
+    /unavailable/,
+  );
+});
+test("an explicit request for a non-Codex worker ignores stale exhaustion", () => {
+  const claude: Usage = {
+    agent: "claude",
+    pool: "claude-primary",
+    quality: "measured",
+    observedAt: Date.now() - stale,
+    remainingPercent: 0,
+  };
+  assert.equal(
+    route(
+      { ...input, prefer: "claude" },
+      config,
+      { claude },
+      { codex: true, claude: true },
+    ).agent,
+    "claude",
+  );
+});

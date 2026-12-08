@@ -51,6 +51,12 @@ Codex delivery: the terminal `result.json` and the inbox entry are written immed
 
 `requiredAccess` is optional. Declare `connected_tools`, `external_credentials`, `interactive_approval`, `live_device` (attached hardware or a running simulator or app), `signed_in_cli`, `network_fetch`, `host_file`, or `host_process` if required to complete the worker task. These are coordinator-only: the dispatcher rejects them before queueing with an action for the originating session, which can handle that prerequisite and dispatch the independent local work. Headless workers cannot relay an interactive permission request, and commands can still be denied at runtime. Use the host-only types for checks that cannot be satisfied offline in the checkout. For dependencies, verify the locked version and pass just the required source excerpt or reviewed files.
 
+### Retired or unavailable configured models
+
+An attempt counts as a definitive model rejection only when the provider CLI exits with an error and its error channels (stderr or structured error fields, never task output) explicitly say that the model is invalid, unknown, unsupported, not found or retired, and the worker shows no progress: no tokens, no tool, text or step events, and no native permission denials. Phrases that could be temporary, such as "model unavailable" or "overloaded", and errors about authentication, quota or permissions are not rejections. The attempt is recorded with outcome `availability` and `modelRejected: true`.
+
+If the model came from `agents.AGENT.model` and the checkout is still unchanged, the dispatcher retries the same agent once with `--model` omitted, so the CLI uses its own subscription default. The retry uses the same subscription-only environment and account pool, so it never falls back to an API key or paid pool. It uses the task's single fallback slot and is still bounded by the deadline, cancellation and the agent's own reserve and cooldown rules. If those rules prevent the same agent from retrying an automatically routed task, the dispatcher can use an eligible alternative worker. The retry's attempt record has `routing: "model_retry"`, `resolvedModel: null` and `modelFallback: { from, reason: "model_rejected" }`. A model chosen by the task (`model` with `prefer`) is never replaced. OpenCode never omits its model, because its CLI default could use a pool other than `opencode-go`. Auto-routed OpenCode tasks use ordinary eligible-worker fallback instead, and tasks with `prefer: "opencode"` stop. A second rejection, a changed checkout, or a case with no safe alternative fails with an error that names the rejected model and how to fix it.
+
 ### Worker prerequisites
 
 `requiredFiles` (up to 50) and `requiredCommands` (up to 20) are optional. Omitting them, or passing empty arrays, keeps the previous behavior and idempotency.
@@ -105,3 +111,5 @@ separate personal Muse destination. They do not create coding-worker tasks.
 `resetsAt` and `blockedUntil` are Unix **milliseconds**. Clear a manual cooldown by setting `blockedUntil: 0`. A manual Codex estimate does not unlock automatic Codex dispatch; use a measured observation or explicit preference.
 
 `get` returns the full local task record, including its goal. MCP tools return compact views. Task artifacts include `snapshot.json`, `attempt-N.json`, `changes.patch`, `changed-files.txt`, and terminal `result.json`.
+
+If `snooze.codexHistory` points to the local Codex thread-history SQLite database, Dispatcher waits for the originating root turn to finish before queueing a wake. Acknowledgement during the active turn suppresses the wake. If the configured projection is inaccessible, results remain recoverable while the wake waits.

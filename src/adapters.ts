@@ -16,6 +16,11 @@ import {
 } from "./isolation.js";
 import type { Config, Agent, TaskInput } from "./config.js";
 import { run, subscriptionEnv, type RunResult } from "./process.js";
+import {
+  bedrockEnv,
+  constrainBedrockArgs,
+  type BedrockConfig,
+} from "./bedrock.js";
 import { classifyAuthError } from "./usage.js";
 import type { PermissionScope } from "./store.js";
 export function workerCommand(
@@ -163,6 +168,34 @@ export function workerCommand(
   if (model) args.push("--model", model);
   return { command: config.agents[agent].command, args };
 }
+/**
+ * Recovery after a definitive startup model rejection. `omit_model` reruns the same provider and
+ * subscription with the model flag left out so the CLI picks its own default; `fallback` permits
+ * normal eligible-worker routing; `none` stops with an error. A caller-chosen model or provider is
+ * never replaced, and OpenCode never omits its model because its CLI default may use another pool.
+ */
+export function modelRecovery(
+  agent: Agent,
+  input: TaskInput,
+  config: Config,
+): "omit_model" | "fallback" | "none" {
+  if (input.model) return "none";
+  if (agent !== "opencode" && config.agents[agent].model) return "omit_model";
+  return input.prefer ? "none" : "fallback";
+}
+export function modelRejectedError(
+  agent: Agent,
+  model: string | null,
+  retried: boolean,
+) {
+  const fix =
+    agent === "opencode"
+      ? "OpenCode accepts only opencode-go/ models, so its CLI default is never used; configure a supported opencode-go/ model in agents.opencode.model"
+      : model
+        ? `Update or remove agents.${agent}.model, or resubmit with a supported model`
+        : `The ${agent} subscription default model was also rejected; check the provider CLI`;
+  return `${agent} rejected model ${model ?? "(subscription default)"} before execution.${retried ? " The one same-provider retry was already used." : ""} No paid or API route was tried. ${fix}, then resubmit with a new idempotencyKey.`;
+}
 const workerStatus =
   /^DISPATCHER_STATUS: (completed|blocked_permission|incomplete)$/;
 const reportedPermissionBlock =
@@ -196,6 +229,61 @@ export interface Outcome {
   nativePermission?: boolean;
   /** Coarse categories of natively denied tools; never tool input. */
   permissionScopes?: PermissionScope[];
+  /** Model the provider named in structured output, only when exactly one was reported. */
+  model?: string;
+  /**
+   * The provider explicitly rejected the requested model at startup, before any worker progress.
+   * Never set for ambiguous availability, auth, quota or permission failures, or after tokens,
+   * tool events or task output.
+   */
+  modelRejected?: boolean;
+}
+// Explicit invalid/retired-model wording only; transient phrasing such as "model unavailable" or
+// "overloaded" stays ambiguous availability.
+const invalidModel =
+  /\b(?:invalid|unknown|unsupported|unrecognized) model\b|\bmodel[_ ]?not[_ ]?found\b|modelnotfound|\bmodel\b[^\n]{0,160}?\b(?:not found|does not exist|doesn['’]t exist|is not supported|not supported|is not a valid|has been (?:retired|deprecated|removed|discontinued)|is (?:retired|deprecated|discontinued)|no longer (?:available|supported)|may not exist)\b/;
+// Session/turn bookkeeping and error carriers that a CLI emits before any model work.
+const startupEvents = new Set([
+  "thread.started",
+  "turn.started",
+  "turn.failed",
+  "error",
+  "system",
+]);
+const modelId = /^[A-Za-z0-9][A-Za-z0-9._:/@()\- ]{0,119}$/;
+/**
+ * Collects provider-reported model identifiers from structured fields only. Worker text is never
+ * scanned, and an ambiguous report (several models) yields none rather than a guess.
+ */
+function reportedModels(
+  agent: Agent,
+  e: Record<string, unknown>,
+  into: Set<string>,
+) {
+  const add = (v: unknown) => {
+    if (typeof v === "string" && modelId.test(v)) into.add(v);
+  };
+  if (agent === "claude") {
+    if (e.type === "system" && e.subtype === "init") add(e.model);
+    const usage = e.modelUsage;
+    if (
+      (e.type === "result" || typeof e.result === "string") &&
+      usage &&
+      typeof usage === "object" &&
+      !Array.isArray(usage)
+    )
+      for (const key of Object.keys(usage)) add(key);
+  }
+  if (agent !== "opencode" || e.type !== "step_start") return;
+  // OpenCode assistant message parts.
+  const part = e.part as
+    { modelID?: unknown; providerID?: unknown } | undefined;
+  if (typeof part?.modelID === "string")
+    add(
+      typeof part.providerID === "string"
+        ? `${part.providerID}/${part.modelID}`
+        : part.modelID,
+    );
 }
 /** Classifies a denied tool by its leading name token only, so command bodies and paths are never read. */
 function deniedScope(record: unknown): PermissionScope {
@@ -223,11 +311,17 @@ function deniedScope(record: unknown): PermissionScope {
 }
 export function parseOutcome(agent: Agent, result: RunResult): Outcome {
   const events: Record<string, unknown>[] = [];
+  let progress = false;
   for (const line of result.stdout.split("\n")) {
+    if (!line.trim()) continue;
     try {
-      events.push(JSON.parse(line));
+      const event = JSON.parse(line);
+      if (event && typeof event === "object" && !Array.isArray(event))
+        events.push(event);
+      else progress = true;
     } catch {
-      /* diagnostics */
+      // Unstructured output could be work already performed.
+      progress = true;
     }
   }
   let sessionId: string | undefined,
@@ -236,13 +330,32 @@ export function parseOutcome(agent: Agent, result: RunResult): Outcome {
     permission = false,
     modelError = false;
   const scopes = new Set<PermissionScope>();
+  const models = new Set<string>();
   const errorText: string[] = [];
   for (const e of events) {
+    reportedModels(agent, e, models);
+    // Unknown event types can carry a late error after doing work.
+    const startupError =
+      (e.type === "result" || e.type === undefined) && e.is_error === true;
+    const antigravityError =
+      agent === "antigravity" &&
+      e.type === undefined &&
+      e.status === "ERROR" &&
+      !!e.error &&
+      !e.response &&
+      (e.num_turns === undefined || e.num_turns === 0);
+    if (
+      !startupEvents.has(String(e.type)) &&
+      !startupError &&
+      !antigravityError
+    )
+      progress = true;
     const error = e.error as
       { message?: string; data?: { message?: string } } | undefined;
     for (const text of [
       error?.message,
       error?.data?.message,
+      antigravityError && typeof e.error === "string" ? e.error : undefined,
       e.type === "error" ? e.message : undefined,
       e.is_error === true ? e.result : undefined,
     ])
@@ -326,6 +439,13 @@ export function parseOutcome(agent: Agent, result: RunResult): Outcome {
     status === "completed" && !!summary.trim() && !saysBlocked;
   let kind: Outcome["kind"] = "success";
   let authFailure: string | undefined;
+  let modelRejected = false;
+  // Provider error channels only; task output never counts as a model rejection.
+  const providerError = (
+    result.stderr +
+    "\n" +
+    errorText.join("\n")
+  ).toLowerCase();
   if (result.stopReason)
     kind = result.stopReason === "cancelled" ? "permission" : "failure";
   // Native denial lists describe attempted operations, including ones the worker recovered from.
@@ -343,6 +463,15 @@ export function parseOutcome(agent: Agent, result: RunResult): Outcome {
     else if (/rate.?limit|quota|usage limit|limit reached/.test(evidence))
       kind = "quota";
     else if (
+      result.code !== 0 &&
+      !progress &&
+      !tokens &&
+      invalidModel.test(providerError) &&
+      !/permission|denied|forbidden|not allowed/.test(providerError)
+    ) {
+      kind = "availability";
+      modelRejected = true;
+    } else if (
       result.code === 127 ||
       /service unavailable|model unavailable|provider.no-route|overloaded|connection refused|not logged in|authentication|login required/.test(
         evidence,
@@ -370,7 +499,9 @@ export function parseOutcome(agent: Agent, result: RunResult): Outcome {
       `Worker ${kind}; ${result.stopReason ?? result.stderr.slice(0, 1000)}`,
     tokens,
     kind,
+    ...(models.size === 1 ? { model: [...models][0] } : {}),
     ...(authFailure ? { authFailure } : {}),
+    ...(modelRejected ? { modelRejected } : {}),
     ...(permission && !result.stopReason
       ? { nativePermission: true, permissionScopes: [...scopes].sort() }
       : {}),
@@ -384,10 +515,20 @@ export async function execute(
   signal: AbortSignal,
   onSpawn?: (pid: number) => void,
   artifactDir?: string,
+  bedrock?: BedrockConfig,
 ) {
+  if (bedrock && agent !== "claude")
+    throw new Error("Bedrock requires the Claude Code adapter");
   const sessionId = randomUUID();
-  const native = workerCommand(agent, input, config, sessionId, cwd);
-  const env = subscriptionEnv();
+  const native = workerCommand(
+    agent,
+    bedrock ? { ...input, model: bedrock.model } : input,
+    config,
+    sessionId,
+    cwd,
+  );
+  const env = bedrock ? bedrockEnv(bedrock) : subscriptionEnv();
+  if (bedrock) constrainBedrockArgs(native.args, bedrock);
   let restore = () => {};
   if (agent === "cursor") {
     if (!artifactDir)

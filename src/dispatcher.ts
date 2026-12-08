@@ -17,6 +17,9 @@ import {
   expired,
   type Task,
   type NeedsInput,
+  type Usage,
+  type AttemptRecord,
+  type RoutingCategory,
 } from "./store.js";
 import {
   loadConfig,
@@ -36,6 +39,12 @@ import {
   loginNeeded,
 } from "./usage.js";
 import { route } from "./routing.js";
+import { codexTurnState } from "./codex-wake.js";
+import {
+  bedrockCandidate,
+  bedrockIdentity,
+  reserveBedrockRun,
+} from "./bedrock.js";
 import {
   validateCwd,
   snapshot,
@@ -43,7 +52,12 @@ import {
   reviewCheckoutUnchanged,
   prerequisiteProblems,
 } from "./worktree.js";
-import { execute, type Outcome } from "./adapters.js";
+import {
+  execute,
+  modelRecovery,
+  modelRejectedError,
+  type Outcome,
+} from "./adapters.js";
 import { identity, sameProcess, run } from "./process.js";
 export const entry = fileURLToPath(new URL("./cli.js", import.meta.url));
 export function resultPath(state: string, id: string) {
@@ -180,6 +194,12 @@ export async function registerSnooze(store: Store, config: Config, task: Task) {
     });
     return;
   }
+  if (
+    config.snooze.codexHistory &&
+    codexTurnState(config.snooze.codexHistory, task.input.origin.sessionId) !==
+      "idle"
+  )
+    return;
   // Persist an uncertain marker before crossing the process boundary. Never repeat an ambiguous schedule.
   if (!store.claimDelivery(task.id, ["pending"])) return;
   const args = [...config.snooze.args];
@@ -278,6 +298,22 @@ export async function reconcileDelivery(store: Store, config: Config) {
     }
   }
 }
+/** Freshness of the cached allowance the router used; numbers only, no provider notes. */
+export function usageSnapshot(
+  u: Usage | undefined,
+  now: number,
+): AttemptRecord["usageAtStart"] {
+  if (!u) return { quality: "none" };
+  return {
+    quality: u.quality,
+    observedAt: u.observedAt,
+    ageSeconds: Math.max(0, Math.round((now - u.observedAt) / 1000)),
+    ...(u.remainingPercent !== undefined
+      ? { remainingPercent: u.remainingPercent }
+      : {}),
+    ...(u.blockedUntil && u.blockedUntil > now ? { blocked: true } : {}),
+  };
+}
 export async function runTask(store: Store, config: Config, id: string) {
   const abort = new AbortController();
   const stop = () => abort.abort();
@@ -301,14 +337,40 @@ export async function runTask(store: Store, config: Config, id: string) {
     });
     await refreshUsage(store, config);
     const available = await availability(config, store);
-    let selection = route(
-      task.input,
-      config,
-      Object.fromEntries(
-        Object.keys(config.agents).map((a) => [a, store.usage(a as Agent)]),
-      ),
-      available,
-    );
+    const chooseInitial = () =>
+      route(
+        task.input,
+        config,
+        Object.fromEntries(
+          Object.keys(config.agents).map((a) => [a, store.usage(a as Agent)]),
+        ),
+        available,
+      );
+    let bedrock: ReturnType<typeof bedrockCandidate>;
+    let selection: ReturnType<typeof route>;
+    try {
+      selection = chooseInitial();
+    } catch (error) {
+      bedrock = bedrockCandidate(store, config, task.input);
+      if (!bedrock) throw error;
+      if (!(await bedrockIdentity(bedrock)))
+        throw new Error(
+          "Emergency Bedrock identity unavailable; sign in to the configured AWS profile",
+          { cause: error },
+        );
+      selection = {
+        agent: "claude",
+        reason:
+          "Explicit emergency authorization: using the configured AWS Bedrock pool",
+      };
+    }
+    let routing: RoutingCategory = bedrock
+      ? "explicit"
+      : task.input.prefer
+        ? "explicit"
+        : selection.reason.startsWith("Capability advantage")
+          ? "capability"
+          : "preference";
     if (abort.signal.aborted || terminal(store.get(id).status)) return;
     store.update(id, { agent: selection.agent, reason: selection.reason });
     const tree = await snapshot(store.state, id, task.input);
@@ -324,6 +386,8 @@ export async function runTask(store: Store, config: Config, id: string) {
       });
       return;
     }
+    // Model rejected at startup on attempt 1; the retry runs the same provider with no model flag.
+    let rejectedModel: string | undefined;
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (abort.signal.aborted || terminal(store.get(id).status)) return;
       const deadline = deadlineAt(task);
@@ -335,7 +399,7 @@ export async function runTask(store: Store, config: Config, id: string) {
         return;
       }
       // Clamp the attempt so the whole task, including queue wait, stays within its deadline.
-      const attemptConfig =
+      let attemptConfig =
         deadline === undefined
           ? config
           : {
@@ -345,12 +409,39 @@ export async function runTask(store: Store, config: Config, id: string) {
                 Math.max(1, Math.ceil((deadline - Date.now()) / 1000)),
               ),
             };
+      if (rejectedModel)
+        attemptConfig = {
+          ...attemptConfig,
+          agents: {
+            ...attemptConfig.agents,
+            [selection.agent]: {
+              ...attemptConfig.agents[selection.agent],
+              model: undefined,
+            },
+          },
+        } as Config;
+      if (bedrock) {
+        if (!reserveBedrockRun(store, bedrock, id))
+          throw new Error("Emergency Bedrock run limit reached");
+        attemptConfig = {
+          ...attemptConfig,
+          timeoutSeconds: Math.min(
+            attemptConfig.timeoutSeconds,
+            bedrock.timeoutSeconds,
+          ),
+        };
+      }
       used.push(selection.agent);
       task = store.update(id, {
         agent: selection.agent,
         reason: selection.reason,
         attempts: attempt,
       });
+      const startedAt = Date.now();
+      const usageAtStart = usageSnapshot(
+        store.usage(selection.agent),
+        startedAt,
+      );
       const { result, outcome } = await execute(
         selection.agent,
         task.input,
@@ -360,20 +451,66 @@ export async function runTask(store: Store, config: Config, id: string) {
         (pid) =>
           store.update(id, { workerPid: pid, workerIdentity: identity(pid) }),
         tree.artifactDir,
+        bedrock,
       );
       writeFileSync(
         join(tree.artifactDir, `attempt-${attempt}.json`),
         JSON.stringify({ agent: selection.agent, ...result, outcome }, null, 2),
         { mode: 0o600 },
       );
+      const finishedAt = Date.now();
+      const resolvedModel =
+        bedrock?.model ??
+        task.input.model ??
+        attemptConfig.agents[selection.agent].model ??
+        null;
+      const record: AttemptRecord = {
+        attempt,
+        agent: selection.agent,
+        provider: bedrock ? "aws-bedrock" : config.agents[selection.agent].pool,
+        requestedModel: task.input.model ?? null,
+        resolvedModel,
+        ...(outcome.model ? { observedModel: outcome.model } : {}),
+        startedAt,
+        finishedAt,
+        durationMs: finishedAt - startedAt,
+        ...(typeof outcome.tokens === "number" &&
+        Number.isFinite(outcome.tokens) &&
+        outcome.tokens >= 0
+          ? { tokens: outcome.tokens }
+          : {}),
+        outcome: outcome.kind,
+        ...(outcome.authFailure ? { authFailure: true } : {}),
+        ...(outcome.modelRejected ? { modelRejected: true } : {}),
+        ...(rejectedModel
+          ? {
+              modelFallback: {
+                from: rejectedModel,
+                reason: "model_rejected" as const,
+              },
+            }
+          : {}),
+        ...(result.stopReason
+          ? {
+              stopReason:
+                result.stopReason === "timeout" ||
+                result.stopReason === "cancelled"
+                  ? result.stopReason
+                  : "other",
+            }
+          : {}),
+        routing,
+        usageAtStart,
+      };
       store.update(id, {
+        attemptLog: [...(store.get(id).attemptLog ?? []), record],
         workerSessionId: outcome.sessionId,
         ...(outcome.nativePermission
           ? { permissionDenialsObserved: true }
           : {}),
       });
       // Invalidate before any later refresh or rerouting can reuse cached readiness.
-      if (outcome.authFailure)
+      if (outcome.authFailure && !bedrock)
         recordWorkerAuthFailure(
           store,
           config,
@@ -381,11 +518,11 @@ export async function runTask(store: Store, config: Config, id: string) {
           outcome.authFailure,
         );
       await capturePatch(tree.worktree, tree.baseCommit, tree.artifactDir);
-      if (outcome.tokens !== undefined) {
+      if (outcome.tokens !== undefined && !bedrock) {
         const u = store.usage(selection.agent);
         if (u) store.setUsage({ ...u, lastTaskTokens: outcome.tokens });
       }
-      await refreshUsage(store, config, true);
+      if (!bedrock) await refreshUsage(store, config, true);
       if (abort.signal.aborted || terminal(store.get(id).status)) {
         finish(store, id, { status: "cancelled", summary: outcome.summary });
         return;
@@ -403,6 +540,21 @@ export async function runTask(store: Store, config: Config, id: string) {
         finish(store, id, { status: "completed", summary: outcome.summary });
         return;
       }
+      if (bedrock) {
+        finish(store, id, {
+          status:
+            outcome.kind === "permission" || outcome.authFailure
+              ? "blocked"
+              : "failed",
+          summary: outcome.summary,
+          error:
+            "Emergency Bedrock attempt ended; no retry was made. See attempt artifact.",
+          ...(outcome.kind === "permission"
+            ? { needsInput: permissionHandoff(outcome, attempt) }
+            : {}),
+        });
+        return;
+      }
       if (outcome.kind === "quota") {
         const previous = store.usage(selection.agent);
         const reset = previous?.resetsAt;
@@ -414,8 +566,46 @@ export async function runTask(store: Store, config: Config, id: string) {
           observedAt: previous?.observedAt ?? Date.now(),
           blockedUntil:
             reset && reset > Date.now() ? reset : Date.now() + 30 * 60000,
+          cooldownReason: "quota",
           note: "Observed quota failure; cooldown until measured reset or 30 minutes",
         });
+      }
+      // A definitive startup rejection may retry once on the same provider and subscription with the
+      // model flag omitted, and only while nothing in the checkout suggests the worker did any work.
+      const modelPlan =
+        outcome.modelRejected &&
+        attempt === 1 &&
+        (await reviewCheckoutUnchanged(tree.worktree, tree.baseCommit))
+          ? modelRecovery(selection.agent, task.input, config)
+          : "none";
+      if (outcome.modelRejected && modelPlan === "omit_model") {
+        const previous = selection.agent;
+        try {
+          // Only the same agent is eligible, so reserve and cooldown rules still apply to it.
+          const next = route(
+            task.input,
+            config,
+            Object.fromEntries(
+              Object.keys(config.agents).map((a) => [
+                a,
+                store.usage(a as Agent),
+              ]),
+            ),
+            await availability(config, store),
+            agents.filter((a) => a !== previous),
+          );
+          if (next.agent === previous) {
+            rejectedModel = resolvedModel ?? undefined;
+            selection = {
+              agent: previous,
+              reason: `${next.reason}; retrying ${previous} once with its subscription default model after the configured model was rejected before execution`,
+            };
+            routing = "model_retry";
+            continue;
+          }
+        } catch {
+          /* report the rejection below */
+        }
       }
       const retryReview =
         attempt === 1 &&
@@ -427,6 +617,7 @@ export async function runTask(store: Store, config: Config, id: string) {
       if (
         attempt === 1 &&
         !task.input.prefer &&
+        (!outcome.modelRejected || modelPlan !== "none") &&
         (retryReview || ["quota", "availability"].includes(outcome.kind))
       ) {
         try {
@@ -443,6 +634,7 @@ export async function runTask(store: Store, config: Config, id: string) {
             await availability(config, store),
             used,
           );
+          routing = retryReview ? "review_retry" : "fallback";
           if (retryReview)
             selection.reason += `; retrying read-only review after ${previous} tool denial`;
           continue;
@@ -462,7 +654,13 @@ export async function runTask(store: Store, config: Config, id: string) {
           ? `${loginNeeded(selection.agent, outcome.authFailure)} No work was retried; see attempt artifact`
           : outcome.kind === "permission"
             ? "Worker permission denied; attempt artifacts retained. Inspect the denied operation and complete any authorized checks available in the originating session."
-            : `Worker ${outcome.kind}; see attempt artifact`,
+            : outcome.modelRejected
+              ? modelRejectedError(
+                  selection.agent,
+                  resolvedModel,
+                  !!rejectedModel,
+                )
+              : `Worker ${outcome.kind}; see attempt artifact`,
         ...(outcome.kind === "permission" && !outcome.authFailure
           ? { needsInput: permissionHandoff(outcome, attempt) }
           : {}),
@@ -517,6 +715,7 @@ export function recordWorkerAuthFailure(
     quality: previous?.quality ?? "unknown",
     observedAt: previous?.observedAt ?? Date.now(),
     blockedUntil: Date.now() + 30 * 60000,
+    cooldownReason: "auth",
     note: loginNeeded(agent, reason),
   });
 }

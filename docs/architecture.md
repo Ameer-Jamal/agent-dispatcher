@@ -22,6 +22,8 @@ Process identity includes PID and OS start time. Recovery marks absent runners i
 
 Allowance observations are separate from agent/account pool names. Codex account inspection uses `initialize`, `account/read`, and `account/rateLimits/read`; no inference request is made. A global one-minute observation throttle includes pre/post-task checks and active reserve monitoring. Failed observations become unknown. The smallest headroom across reported windows governs automatic launch eligibility.
 
+A failed observation is not a new fact about the account, so it keeps the evidence already held: an active quota cooldown still excludes the worker, and the last observed token usage is retained. Measured exhaustion blocks a worker only while the observation is fresh; a stale "0% remaining" reading is treated as unknown eligibility instead of a permanent block, because allowance windows reset on their own. Codex keeps the strict rule: automatic launches need fresh measured headroom above the reserve, and an explicit Codex request never bypasses a recorded exhaustion.
+
 The reserve is best effort; account state can change between checks, and a single inference can consume more than expected. No per-task subscription token cap is promised. Claude has no integrated supported remaining-allowance endpoint in v1. Provider-side billing settings still apply.
 
 ## Retention

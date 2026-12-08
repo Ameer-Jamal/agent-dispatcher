@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -23,7 +24,12 @@ import {
 } from "../src/dispatcher.js";
 import { view } from "../src/mcp.js";
 import { identity } from "../src/process.js";
-import { workerCommand, parseOutcome } from "../src/adapters.js";
+import {
+  workerCommand,
+  parseOutcome,
+  modelRecovery,
+  modelRejectedError,
+} from "../src/adapters.js";
 import { subscriptionEnv } from "../src/process.js";
 import { randomUUID } from "node:crypto";
 test("preflight rejects required access before queueing a worker", () => {
@@ -307,6 +313,24 @@ test("quota failure permits one measured-budget fallback to Codex", async () => 
     assert.equal(done.agent, "codex");
     assert.equal(done.attempts, 2);
     assert.ok(f.store.usage("claude")!.blockedUntil! > Date.now());
+    // Compact per-attempt metadata: closed enums and models only, never task text.
+    const log = done.attemptLog!;
+    assert.deepEqual(
+      log.map((r) => [r.attempt, r.agent, r.outcome, r.routing, r.provider]),
+      [
+        [1, "claude", "quota", "preference", "claude-primary"],
+        [2, "codex", "success", "fallback", "chatgpt-primary"],
+      ],
+    );
+    for (const r of log) {
+      assert.equal(r.requestedModel, null);
+      assert.equal(r.resolvedModel, null);
+      assert.equal(r.observedModel, undefined);
+      assert.ok(r.durationMs >= 0 && r.finishedAt >= r.startedAt);
+    }
+    assert.equal(log[1]!.usageAtStart.quality, "measured");
+    assert.equal(log[1]!.usageAtStart.remainingPercent, 75);
+    assert.doesNotMatch(JSON.stringify(log), /worker\.txt|Usage limit|repo/);
   } finally {
     f.cleanup();
   }
@@ -446,6 +470,49 @@ test("Codex wake waits for the acknowledgement grace and is suppressed after ack
     assert.equal(scheduled(f.root), 0);
     assert.equal(f.store.get(task.id).delivery, "acknowledged");
   } finally {
+    f.cleanup();
+  }
+});
+test("active originating Codex turn defers wake until idle and acknowledgement suppresses it", async () => {
+  const f = fixture();
+  const historyPath = join(f.root, "thread-history.sqlite");
+  const history = new DatabaseSync(historyPath);
+  try {
+    history.exec(
+      "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, root_turn_id TEXT, rollout_ordinal INTEGER, status TEXT)",
+    );
+    const write = history.prepare(
+      "INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)",
+    );
+    const origin = { client: "codex" as const, sessionId: randomUUID() };
+    const config = {
+      ...f.config,
+      snooze: { ...f.config.snooze!, codexHistory: historyPath },
+    };
+    write.run(origin.sessionId, "root", "root", 1, "inProgress");
+    const task = submit(f.store, config, { ...f.input, origin });
+    finish(f.store, task.id, { status: "completed" });
+    pastGrace(f, task.id);
+    await reconcileDelivery(f.store, config);
+    assert.equal(scheduled(f.root), 0);
+    assert.equal(f.store.get(task.id).delivery, "pending");
+    acknowledge(f.store, task.id, origin);
+    history.exec("UPDATE thread_turns SET status='completed'");
+    await reconcileDelivery(f.store, config);
+    assert.equal(scheduled(f.root), 0);
+
+    const unacknowledged = submit(f.store, config, {
+      ...f.input,
+      idempotencyKey: "different-task",
+      origin,
+    });
+    finish(f.store, unacknowledged.id, { status: "completed" });
+    pastGrace(f, unacknowledged.id);
+    await reconcileDelivery(f.store, config);
+    await reconcileDelivery(f.store, config);
+    assert.equal(scheduled(f.root), 1);
+  } finally {
+    history.close();
     f.cleanup();
   }
 });
@@ -651,6 +718,346 @@ test("pre-taskType idempotency records survive a configuration upgrade", () => {
       .prepare("UPDATE tasks SET data=? WHERE id=?")
       .run(JSON.stringify(old), task.id);
     assert.equal(submit(f.store, f.config, f.input).id, task.id);
+  } finally {
+    f.cleanup();
+  }
+});
+
+const workerCalls = (root: string) =>
+  readFileSync(join(root, "calls.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[])
+    .filter((args) => args[0] === "exec" || args[0] === "-p");
+const withModels = (
+  f: ReturnType<typeof fixture>,
+  models: { claude?: string; codex?: string },
+) => ({
+  ...f.config,
+  agents: {
+    ...f.config.agents,
+    claude: { ...f.config.agents.claude, model: models.claude },
+    codex: { ...f.config.agents.codex, model: models.codex },
+  },
+});
+test("a startup model rejection retries once on the same subscription with the model flag omitted", async () => {
+  const saved = {
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  };
+  // Paid API credentials in the parent environment must never reach either attempt.
+  process.env.OPENAI_API_KEY = "sk-test-paid";
+  process.env.ANTHROPIC_API_KEY = "sk-test-paid";
+  try {
+    for (const { agent, model, prefer, pool, routing } of [
+      {
+        agent: "claude" as const,
+        model: "claude-old",
+        prefer: undefined,
+        pool: "claude-primary",
+        routing: "preference",
+      },
+      {
+        agent: "codex" as const,
+        model: "gpt-old",
+        prefer: "codex" as const,
+        pool: "chatgpt-primary",
+        routing: "explicit",
+      },
+    ]) {
+      const f = fixture("model-retired");
+      try {
+        const config = withModels(f, { [agent]: model });
+        const task = submit(f.store, config, { ...f.input, prefer });
+        f.store.update(task.id, { status: "running" });
+        await runTask(f.store, config, task.id);
+        const done = f.store.get(task.id);
+        assert.equal(done.status, "completed", agent);
+        assert.equal(done.agent, agent);
+        assert.equal(done.attempts, 2);
+        assert.match(done.reason!, /subscription default model/);
+        const calls = workerCalls(f.root);
+        assert.equal(calls.length, 2, agent);
+        assert.equal(calls[0]![calls[0]!.indexOf("--model") + 1], model);
+        assert.ok(!calls[1]!.includes("--model"), agent);
+        assert.ok(!calls[1]!.includes(model), agent);
+        for (const args of calls) {
+          assert.equal(args[0], agent === "codex" ? "exec" : "-p");
+          if (agent === "codex")
+            assert.ok(args.includes('forced_login_method="chatgpt"'));
+        }
+        const env = readFileSync(join(f.root, "env.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.deepEqual(env, [[], []]);
+        assert.deepEqual(
+          done.attemptLog!.map((r) => [
+            r.agent,
+            r.provider,
+            r.outcome,
+            r.routing,
+            r.requestedModel,
+            r.resolvedModel,
+            r.modelRejected,
+            r.modelFallback,
+          ]),
+          [
+            [
+              agent,
+              pool,
+              "availability",
+              routing,
+              null,
+              model,
+              true,
+              undefined,
+            ],
+            [
+              agent,
+              pool,
+              "success",
+              "model_retry",
+              null,
+              null,
+              undefined,
+              { from: model, reason: "model_rejected" },
+            ],
+          ],
+        );
+        const first = JSON.parse(
+          readFileSync(join(done.artifactDir!, "attempt-1.json"), "utf8"),
+        );
+        assert.equal(first.outcome.modelRejected, true);
+      } finally {
+        f.cleanup();
+      }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved))
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  }
+});
+test("model rejection never repeats after possible work, ambiguity, a second rejection or an explicit model", async () => {
+  for (const { mode, extra, attempts, status, agents, error, rejected } of [
+    {
+      mode: "model-always",
+      extra: {},
+      attempts: 2,
+      status: "failed",
+      agents: ["claude", "claude"],
+      error: /retry was already used.*No paid or API route/,
+      rejected: [true, true],
+    },
+    {
+      // Tokens were spent, so this is not a pre-execution rejection.
+      mode: "model-progress",
+      extra: {},
+      attempts: 1,
+      status: "failed",
+      agents: ["claude"],
+      error: /Worker failure/,
+      rejected: [undefined],
+    },
+    {
+      // Detected as a rejection, but the checkout changed, so nothing is replayed anywhere.
+      mode: "model-dirty",
+      extra: {},
+      attempts: 1,
+      status: "failed",
+      agents: ["claude"],
+      error: /rejected model claude-old before execution/,
+      rejected: [true],
+    },
+    {
+      // Ambiguous availability uses ordinary routing, never model omission.
+      mode: "model-ambiguous",
+      extra: {},
+      attempts: 2,
+      status: "completed",
+      agents: ["claude", "codex"],
+      error: undefined,
+      rejected: [undefined, undefined],
+    },
+    {
+      // A caller-chosen model and provider are never replaced.
+      mode: "model-retired",
+      extra: { prefer: "claude" as const, model: "claude-old" },
+      attempts: 1,
+      status: "failed",
+      agents: ["claude"],
+      error: /rejected model claude-old before execution/,
+      rejected: [true],
+    },
+  ]) {
+    const f = fixture(mode);
+    try {
+      const config = withModels(f, { claude: "claude-old" });
+      const task = submit(f.store, config, { ...f.input, ...extra });
+      f.store.update(task.id, { status: "running" });
+      await runTask(f.store, config, task.id);
+      const done = f.store.get(task.id);
+      assert.equal(done.attempts, attempts, mode);
+      assert.equal(done.status, status, mode);
+      if (error) assert.match(done.error!, error, mode);
+      assert.deepEqual(
+        done.attemptLog!.map((r) => r.agent),
+        agents,
+        mode,
+      );
+      assert.deepEqual(
+        done.attemptLog!.map((r) => r.modelRejected),
+        rejected,
+        mode,
+      );
+      assert.ok(
+        done.attemptLog!.every((r) => r.routing !== "model_retry") ||
+          mode === "model-always",
+        mode,
+      );
+      assert.equal(workerCalls(f.root).length, attempts, mode);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+test("startup model rejection is detected across adapters only before progress", () => {
+  const fail = (
+    agent: Parameters<typeof parseOutcome>[0],
+    stdout: object[],
+    stderr = "",
+  ) =>
+    parseOutcome(agent, {
+      code: 1,
+      stdout: stdout.map((e) => JSON.stringify(e)).join("\n"),
+      stderr,
+    });
+  assert.equal(
+    fail("opencode", [
+      {
+        type: "error",
+        error: {
+          name: "ProviderModelNotFoundError",
+          data: { message: "Model not found: opencode-go/retired" },
+        },
+      },
+    ]).modelRejected,
+    true,
+  );
+  assert.equal(
+    fail("cursor", [], "Error: model 'gpt-old' does not exist").modelRejected,
+    true,
+  );
+  assert.equal(
+    fail("antigravity", [
+      { status: "ERROR", error: { message: "Unknown model: Gemini Old" } },
+    ]).modelRejected,
+    true,
+  );
+  const agyFailure = {
+    status: "ERROR",
+    response: "",
+    error: "invalid model selection (--model retired): model is not recognized",
+    num_turns: 0,
+    usage: { total_tokens: 0 },
+  };
+  assert.equal(fail("antigravity", [agyFailure]).modelRejected, true);
+  assert.equal(
+    fail("antigravity", [{ ...agyFailure, num_turns: 1 }]).modelRejected,
+    undefined,
+  );
+  // After the provider started the model, the same text is not definitive.
+  assert.equal(
+    fail("opencode", [
+      {
+        type: "step_start",
+        part: { modelID: "retired", providerID: "opencode-go" },
+      },
+      { type: "error", error: { data: { message: "Model not found" } } },
+    ]).modelRejected,
+    undefined,
+  );
+  assert.equal(
+    fail("opencode", [
+      { type: "tool_use", error: { message: "Model not found" } },
+    ]).modelRejected,
+    undefined,
+  );
+  assert.equal(
+    parseOutcome("cursor", {
+      code: 1,
+      stdout: "Unstructured output from the worker",
+      stderr: "Error: unknown model",
+    }).modelRejected,
+    undefined,
+  );
+  // Task output, transient availability, auth and quota failures are not rejections.
+  assert.equal(
+    parseOutcome("claude", {
+      code: 0,
+      stdout: JSON.stringify({ result: "The model is not supported here." }),
+      stderr: "",
+    }).modelRejected,
+    undefined,
+  );
+  for (const stderr of [
+    "model unavailable: overloaded",
+    "Usage limit reached for model x; model not found fallback",
+    "Not logged in. Please run /login",
+    "permission denied: model gpt-old not found",
+  ])
+    assert.equal(fail("cursor", [], stderr).modelRejected, undefined, stderr);
+});
+test("OpenCode model rejection keeps the opencode-go restriction and never omits its model", () => {
+  const f = fixture();
+  try {
+    const config = {
+      ...f.config,
+      agents: {
+        ...f.config.agents,
+        opencode: { ...f.config.agents.opencode, enabled: true },
+      },
+    };
+    // Auto-routed work uses ordinary eligible-worker fallback; a pinned provider stops.
+    assert.equal(modelRecovery("opencode", f.input, config), "fallback");
+    assert.equal(
+      modelRecovery("opencode", { ...f.input, prefer: "opencode" }, config),
+      "none",
+    );
+    assert.equal(
+      modelRecovery(
+        "opencode",
+        { ...f.input, prefer: "opencode", model: "opencode-go/other" },
+        config,
+      ),
+      "none",
+    );
+    assert.equal(
+      modelRecovery("claude", f.input, withModels(f, { claude: "x" })),
+      "omit_model",
+    );
+    // Nothing to omit for an unpinned provider; auto tasks reroute, pinned tasks stop.
+    assert.equal(modelRecovery("claude", f.input, config), "fallback");
+    assert.equal(
+      modelRecovery("claude", { ...f.input, prefer: "claude" }, config),
+      "none",
+    );
+    const omitted = {
+      ...config,
+      agents: {
+        ...config.agents,
+        opencode: { ...config.agents.opencode, model: undefined },
+      },
+    } as typeof config;
+    assert.throws(
+      () => workerCommand("opencode", f.input, omitted, randomUUID()),
+      /opencode-go\/ model/,
+    );
+    assert.match(
+      modelRejectedError("opencode", "opencode-go/minimax-m3", false),
+      /only opencode-go\/ models.*CLI default is never used/,
+    );
   } finally {
     f.cleanup();
   }

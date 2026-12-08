@@ -2,6 +2,10 @@
 
 ## 0.1.0-alpha.2 — Unreleased
 
+- Keep quota evidence across failed usage/availability refreshes: an active cooldown still excludes the worker and the last observed token usage is retained.
+- Treat a stale measured "0% remaining" reading as unknown eligibility outside the Codex reserve instead of a permanent block; a fresh zero and any active cooldown still exclude.
+- Check that Cursor exposes the configured model and clear obsolete probe errors when Cursor or OpenCode Go recovers.
+
 - Add optional `requiredFiles` and `requiredCommands` worker prerequisites, validated before queueing (no escaping or ignored inputs; host PATH lookup only, never executed) and re-checked against the snapshot before a worker starts. Add coordinator-only `live_device` and `signed_in_cli` access types.
 - Return a sanitized `needsInput` permission handoff on genuinely permission-blocked tasks while keeping the `blocked` status and all artifacts; nothing is approved or replayed.
 

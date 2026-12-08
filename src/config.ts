@@ -39,6 +39,23 @@ const workerConfig = (
     })
     .prefault({});
 export const configSchema = z.object({
+  bedrock: z
+    .object({
+      enabled: z.boolean().default(false),
+      profile: z.string().min(1).max(128),
+      region: z.string().regex(/^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$/),
+      accountId: z.string().regex(/^[0-9]{12}$/),
+      model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9:/._-]{1,199}$/),
+      awsCommand: z.string().min(1).default("aws"),
+      timeoutSeconds: z.number().int().min(30).max(900).default(300),
+      unlimitedEmergency: z.boolean().default(false),
+      maxBudgetUsd: z.number().positive().max(10).nullable().default(1),
+      maxTurns: z.number().int().min(1).max(20).default(6),
+      maxOutputTokens: z.number().int().min(512).max(16000).default(4096),
+      maxRunsPerDay: z.number().int().min(1).max(10).nullable().default(1),
+      maxRunsPerMonth: z.number().int().min(1).max(30).nullable().default(5),
+    })
+    .optional(),
   muse: z
     .object({
       enabled: z.boolean().default(false),
@@ -50,6 +67,10 @@ export const configSchema = z.object({
     })
     .prefault({}),
   reservePercent: z.number().min(0).max(100).default(30),
+  opencodeGoUsage: z.boolean().default(false),
+  reportHistory: z
+    .object({ codex: z.string().optional(), opencode: z.string().optional() })
+    .optional(),
   usageMaxAgeSeconds: z.number().int().min(60).default(180),
   timeoutSeconds: z.number().int().min(10).max(14400).default(1800),
   maxOutputBytes: z.number().int().min(1024).max(50_000_000).default(2_000_000),
@@ -59,12 +80,7 @@ export const configSchema = z.object({
       codex: workerConfig("codex", "chatgpt-primary", true),
       claude: workerConfig("claude", "claude-primary", true),
       cursor: workerConfig("agent", "cursor-primary", false, "auto"),
-      antigravity: workerConfig(
-        "agy",
-        "antigravity-primary",
-        false,
-        "Gemini 3.8 Flash (High)",
-      ),
+      antigravity: workerConfig("agy", "antigravity-primary", false),
       opencode: workerConfig(
         "opencode",
         "opencode-go-primary",
@@ -98,6 +114,7 @@ export const configSchema = z.object({
       command: z.string(),
       args: z.array(z.string()).default([]),
       state: z.string().optional(),
+      codexHistory: z.string().optional(),
     })
     .optional(),
 });
@@ -154,6 +171,16 @@ export const taskSchema = z
     taskType: TaskType.default("implementation").describe(
       "Use maintenance for routine test updates, mechanical renames, formatting, dependency updates and small bounded fixes (OpenCode first). Use implementation for substantial features/complex fixes (Claude first), investigation for broad debugging/research, and review for independent review. Choose by the actual work, not by whether it edits code.",
     ),
+    bedrockEmergency: z
+      .object({
+        companyWork: z.literal(true),
+        claudeLow: z.boolean().optional(),
+      })
+      .strict()
+      .optional()
+      .describe(
+        "Authorize one bounded Bedrock run for urgent company work when normal subscription routing is exhausted and either Codex or Claude quota is low. claudeLow is an explicit observed shortage.",
+      ),
     prefer: Agent.optional(),
     model: z.string().min(1).max(200).optional(),
     capabilityReason: z.string().min(1).max(1000).optional(),

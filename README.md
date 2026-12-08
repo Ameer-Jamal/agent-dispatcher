@@ -109,6 +109,27 @@ agent-dispatcher service stop
 agent-dispatcher service start
 ```
 
+### Usage report
+
+```sh
+agent-dispatcher report          # text tables
+agent-dispatcher report --json   # same data as JSON
+```
+
+`report` is read-only. It opens the task database read-only and makes no provider or account calls. It does not refresh usage or create configuration. For the last 24 hours and 7 days it shows:
+
+- **Assignments:** tasks counted by their final agent, with completed, blocked, failed and active totals.
+- **Attempts:** worker runs grouped by agent, provider pool and model, with successes, blocks, unavailable (quota or availability) results, failures and mean duration. The `model source` column shows where the model came from: `observed` (named unambiguously in the worker's structured output), `resolved` (the model passed to the worker CLI), `cli_default` (no model was passed, so the CLI's default is unknown locally) or `unknown`.
+- **Current allowance:** the cached usage record for each agent. Source is `provider_reported`, `manual_estimate` (`usage-set`) or `unknown`, with age, remaining percentage and cooldown. Provider-reported windows, such as `5h` and `weekly`, are listed separately. Local attempt counts for 5h, 24h and 7d are dispatcher task counts. They are not quota.
+
+Each attempt stores compact metadata in its task record: agent, pool, requested, resolved and observed model, timing, outcome, routing category and the cached allowance freshness at the start. The report counts retries and sums reported tokens, with a sample count to show how many attempts supplied token data. Records written before this metadata existed are still counted. For those, agent and outcome are recovered from saved artifacts. Model, reported tokens, and pool information are shown when the artifacts establish them. Other records stay unrecorded. The report never shows goals, paths, file lists, summaries, errors, routing text, session IDs or task IDs.
+
+### Emergency Bedrock
+
+A configured Bedrock pool is available only for urgent company tasks that explicitly set `"bedrockEmergency": { "companyWork": true }`. Use `"claudeLow": true` inside that object only when you have observed low Claude allowance. Dispatcher tries its approved subscription routes first and requires quota pressure before using Bedrock. An uncertain or already-started task is not replayed on Bedrock. Before launch, the pinned AWS profile must resolve to the configured account. The defaults allow a single Bedrock attempt per job, one per UTC day, five per UTC month, up to six agent turns, and an estimated $1 per run with a five-minute timeout. Set `maxRunsPerDay`, `maxRunsPerMonth`, or `maxBudgetUsd` to `null` to remove that limit. Emergency eligibility, one attempt per job, and the turn and runtime limits still apply. The client estimate can overshoot and AWS billing is authoritative. Run `agent-dispatcher bedrock-status` for a non-inference identity check.
+
+`agent-dispatcher usage-refresh opencode` reads the first-party OpenCode Go allowance endpoint without invoking a model. Set `"opencodeGoUsage": true` to also read it during normal worker readiness checks. The dashboard indicates when allowance is unavailable.
+
 To remove the integration, run `service uninstall`, `unregister`, then `npm unlink -g @ameer-jamal/agent-dispatcher`. Private configuration and saved results are retained. Cursor User Rules added through its UI are removed there. See [configuration and interfaces](docs/reference.md) for state locations and lifecycle details.
 
 ## Documentation

@@ -38,6 +38,8 @@ if(args[0]==='app-server'){
  console.log(JSON.stringify({id:msg.id,result}));}});
 }else if(args[0]==='login'){console.error('Logged in using ChatGPT');
 }else if(args[0]==='auth'){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai'}));
+}else if(args[0]==='status'){console.log('Logged in');
+}else if(args[0]==='models'){console.log(c.models ?? 'Available models');
 }else{
  process.stdin.resume();process.stdin.on('end',()=>{
  if(args[0]==='exec'&&c.execError){console.error(c.execError);console.log(JSON.stringify({type:'turn.failed',error:{message:c.execError}}));process.exitCode=1;return;}
@@ -235,3 +237,96 @@ test("coordinator instructions do not treat a spawned worker as progress", () =>
   assert.match(coordinatorInstructions, /not proof a model began work/);
   assert.match(coordinatorInstructions, /do not say a worker is investigating/);
 });
+
+test("a failed refresh keeps the active cooldown and the last token evidence", async () => {
+  const f = provider();
+  try {
+    const blockedUntil = Date.now() + 30 * 60000;
+    f.store.setUsage({
+      agent: "codex",
+      pool: f.config.agents.codex.pool,
+      quality: "measured",
+      observedAt: Date.now(),
+      remainingPercent: 0,
+      blockedUntil,
+      lastTaskTokens: 1234,
+    });
+    f.set({ accountError: "stream disconnected before completion" });
+    await f.refresh();
+    const after = f.store.usage("codex")!;
+    assert.equal(after.quality, "unknown");
+    assert.equal(after.blockedUntil, blockedUntil);
+    assert.equal(after.lastTaskTokens, 1234);
+    // The cooldown still excludes the worker while it is active.
+    assert.equal(providerReadiness(f.store, f.config).codex!.ready, false);
+    assert.equal(
+      providerReadiness(f.store, f.config).codex!.cooldownUntil,
+      blockedUntil,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a failed refresh keeps cooldown evidence for other workers too", async () => {
+  const f = provider();
+  try {
+    const blockedUntil = Date.now() + 30 * 60000;
+    f.store.setUsage({
+      agent: "antigravity",
+      pool: "antigravity-primary",
+      quality: "measured",
+      observedAt: Date.now(),
+      remainingPercent: 0,
+      blockedUntil,
+      lastTaskTokens: 42,
+    });
+    f.config.agents.antigravity.enabled = true;
+    await availability(f.config, f.store);
+    const after = f.store.usage("antigravity")!;
+    assert.equal(after.blockedUntil, blockedUntil);
+    assert.equal(after.lastTaskTokens, 42);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test(
+  "Cursor checks its configured model and replaces a recovered probe error",
+  {
+    skip: process.platform !== "darwin",
+  },
+  async () => {
+    const f = provider();
+    try {
+      f.config.agents.cursor.enabled = true;
+      f.config.agents.cursor.command = f.config.agents.claude.command;
+      const probe = () => {
+        f.store.setMeta("authAttempt:cursor", "0");
+        return availability(f.config, f.store);
+      };
+      assert.equal((await probe()).cursor, false);
+      assert.match(f.store.usage("cursor")!.note!, /no accessible models/);
+      f.set({ models: "Available models\n\ncomposer-2.5 - Composer 2.5" });
+      assert.equal((await probe()).cursor, false);
+      assert.match(f.store.usage("cursor")!.note!, /Configured Cursor model/);
+
+      const blockedUntil = Date.now() + 30 * 60000;
+      f.store.setUsage({
+        ...f.store.usage("cursor")!,
+        blockedUntil,
+        lastTaskTokens: 42,
+      });
+      f.set({ models: "Available models\n\nauto - Auto (default)" });
+      assert.equal((await probe()).cursor, true);
+      const recovered = f.store.usage("cursor")!;
+      assert.equal(recovered.quality, "unknown");
+      assert.match(recovered.note!, /Account login verified/);
+      assert.equal(recovered.blockedUntil, blockedUntil);
+      assert.equal(recovered.lastTaskTokens, 42);
+      assert.equal(providerReadiness(f.store, f.config).cursor!.ready, false);
+    } finally {
+      f.cleanup();
+    }
+  },
+);

@@ -43,6 +43,17 @@ if(args[0]==='app-server'){
  process.stdin.resume();process.stdin.on('end',()=>{
  if(mode==='slow'){setTimeout(()=>console.log(JSON.stringify({result:'Done',session_id:'session'})),30000);return;}
  const codex=args[0]==='exec';
+ if(mode.startsWith('model-')){
+   fs.appendFileSync(${JSON.stringify(join(root, "env.jsonl"))},JSON.stringify(Object.keys(process.env).filter(k=>/API_KEY|AUTH_TOKEN|BASE_URL/.test(k)))+'\\n');
+   if(args.includes('--model')||mode==='model-always'){
+     const fail=(event)=>{console.log(JSON.stringify(event));process.exitCode=1;};
+     if(mode==='model-progress'){fs.writeFileSync('partial.txt','partial\\n');return fail({is_error:true,result:'Model claude-old not found',usage:{input_tokens:10,output_tokens:3}});}
+     if(mode==='model-dirty'){fs.writeFileSync('partial.txt','partial\\n');return fail({is_error:true,result:'Model claude-old not found'});}
+     if(mode==='model-ambiguous')return fail({is_error:true,result:'Model unavailable; try again later'});
+     if(codex){const message="The 'gpt-old' model is not supported when using Codex with a ChatGPT account.";console.log(JSON.stringify({type:'thread.started',thread_id:'t'}));console.log(JSON.stringify({type:'turn.started'}));console.log(JSON.stringify({type:'error',message}));return fail({type:'turn.failed',error:{message}});}
+     return fail({type:'result',is_error:true,result:"There's an issue with the selected model (claude-old). It may not exist or you may not have access to it.",usage:{input_tokens:0,output_tokens:0}});
+   }
+ }
  if(mode==='quota'&&!codex){console.log(JSON.stringify({is_error:true,result:'Usage limit reached'}));process.exitCode=1;return;}
  if(mode==='permission'){console.log(JSON.stringify({result:'Cannot write',permission_denials:[{tool_name:'Write'}]}));return;}
  if(mode.startsWith('review-permission')){

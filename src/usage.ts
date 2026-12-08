@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { run, subscriptionEnv } from "./process.js";
@@ -7,6 +9,7 @@ import type { Config, Agent } from "./config.js";
 import { Store, type Usage } from "./store.js";
 import { agents } from "./config.js";
 import { isolateCommand } from "./isolation.js";
+import { recordAccountPlan } from "./doctor-evidence.js";
 const bucket = z.object({
   primary: z
     .object({
@@ -176,7 +179,12 @@ export const readinessNote =
   "workerHealthy is dispatcher service liveness only; providers[agent].ready reflects sign-in and cooldown. Neither proves a model began work.";
 export async function codexAccount(
   config: Config,
-): Promise<{ subscription: boolean; limits: unknown; limitsError?: string }> {
+): Promise<{
+  subscription: boolean;
+  limits: unknown;
+  limitsError?: string;
+  plan?: unknown;
+}> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       config.agents.codex.command,
@@ -199,7 +207,12 @@ export async function codexAccount(
     >();
     const finish = (
       e?: Error,
-      result?: { subscription: boolean; limits: unknown; limitsError?: string },
+      result?: {
+        subscription: boolean;
+        limits: unknown;
+        limitsError?: string;
+        plan?: unknown;
+      },
     ) => {
       if (finished) return;
       finished = true;
@@ -274,13 +287,47 @@ export async function codexAccount(
               return undefined;
             })
           : undefined;
-        finish(undefined, { subscription, limits, limitsError });
+        finish(undefined, {
+          subscription,
+          limits,
+          limitsError,
+          plan: account?.planType,
+        });
       } catch (e) {
         finish(e instanceof Error ? e : new Error(String(e)));
       }
     })();
   });
 }
+// A probe without allowance evidence still preserves cooldown and prior token usage.
+function unknownUsage(
+  previous: Usage | undefined,
+  agent: Agent,
+  pool: string,
+  note: string,
+  now = Date.now(),
+): Usage {
+  return {
+    agent,
+    pool,
+    quality: "unknown",
+    observedAt: now,
+    ...(previous?.blockedUntil !== undefined
+      ? {
+          blockedUntil: previous.blockedUntil,
+          cooldownReason: previous.cooldownReason,
+        }
+      : {}),
+    ...(previous?.resetsAt !== undefined
+      ? { resetsAt: previous.resetsAt }
+      : {}),
+    ...(previous?.lastTaskTokens !== undefined
+      ? { lastTaskTokens: previous.lastTaskTokens }
+      : {}),
+    note,
+  };
+}
+
 export async function refreshUsage(
   store: Store,
   config: Config,
@@ -317,6 +364,7 @@ export async function refreshUsage(
     }
     // Only a successful remote allowance read proves the saved credentials still work.
     const limits = parseLimits(result.limits, config.agents.codex.pool);
+    recordAccountPlan(store, "codex", result.plan);
     authVerified = true;
     store.setMeta("auth:codex", "true");
     store.setMeta("authCheck:codex", "verified");
@@ -339,13 +387,15 @@ export async function refreshUsage(
       }
     }
     const rejection = authRejection(store, "codex");
-    store.setUsage({
-      agent: "codex",
-      pool: config.agents.codex.pool,
-      quality: "unknown",
-      observedAt: Date.now(),
-      note: rejection && !authVerified ? rejection.action : message,
-    });
+    // A failed refresh keeps the active cooldown and the last token evidence.
+    store.setUsage(
+      unknownUsage(
+        store.usage("codex"),
+        "codex",
+        config.agents.codex.pool,
+        rejection && !authVerified ? rejection.action : message,
+      ),
+    );
   }
 }
 export async function availability(
@@ -364,6 +414,12 @@ export async function availability(
       result.code === 0 &&
       auth.loggedIn === true &&
       auth.authMethod === "claude.ai";
+    if (claude)
+      recordAccountPlan(
+        store,
+        "claude",
+        auth.planTier ?? auth.subscriptionType,
+      );
   } catch {
     /* unavailable */
   }
@@ -465,9 +521,16 @@ export async function availability(
               cwd: homedir(),
               env: { ...subscriptionEnv(), NO_OPEN_BROWSER: "1" },
             });
+            const modelIds = Array.from(
+              stripVTControlCharacters(models.stdout).matchAll(
+                /^\s*([\w./:-]+)[ \t]+-[ \t]+\S/gm,
+              ),
+              ([, id]) => id,
+            );
             if (
               models.code ||
               models.stopReason ||
+              !modelIds.length ||
               /no models available|authentication required|not logged in/i.test(
                 models.stdout + models.stderr,
               )
@@ -475,14 +538,19 @@ export async function availability(
               throw new Error(
                 "Cursor CLI has no accessible models; run agent login and verify agent models",
               );
-            if (!store.usage(agent))
-              store.setUsage({
+            const configuredModel = config.agents[agent].model;
+            if (configuredModel && !modelIds.includes(configuredModel))
+              throw new Error(
+                "Configured Cursor model is unavailable; check agent models and update dispatcher configuration",
+              );
+            store.setUsage(
+              unknownUsage(
+                store.usage(agent),
                 agent,
-                pool: config.agents[agent].pool,
-                quality: "unknown",
-                observedAt: Date.now(),
-                note: "Account login verified; remaining Cursor allowance and plan tier are not exposed by this CLI",
-              });
+                config.agents[agent].pool,
+                "Account login verified; remaining Cursor allowance and plan tier are not exposed by this CLI",
+              ),
+            );
           } else if (agent === "opencode") {
             const version = await run(
               config.agents[agent].command,
@@ -524,32 +592,128 @@ export async function availability(
               );
             if (!available[agent])
               throw new Error("OpenCode Go credential not configured");
-            if (!store.usage(agent))
-              store.setUsage({
-                agent,
-                pool: config.agents[agent].pool,
-                quality: "unknown",
-                observedAt: Date.now(),
-                note: "Go credential verified; Go allowance is not exposed by this CLI. Other providers are prohibited for dispatcher workers.",
-              });
+            if (config.opencodeGoUsage)
+              await refreshOpenCodeGoUsage(store, config);
+            else if (store.usage(agent)?.quality !== "measured")
+              store.setUsage(
+                unknownUsage(
+                  store.usage(agent),
+                  agent,
+                  config.agents[agent].pool,
+                  "OpenCode Go allowance refresh is available with usage-refresh opencode",
+                ),
+              );
           }
           store.setMeta(`auth:${agent}`, String(available[agent]));
         } catch (e) {
           available[agent] = false;
           store.setMeta(`auth:${agent}`, "false");
-          store.setUsage({
-            agent,
-            pool: config.agents[agent].pool,
-            quality: "unknown",
-            observedAt: Date.now(),
-            note: String(e),
-          });
+          // A failed probe keeps the active cooldown and the last token evidence.
+          store.setUsage(
+            unknownUsage(
+              store.usage(agent),
+              agent,
+              config.agents[agent].pool,
+              String(e),
+            ),
+          );
         }
       }),
   );
   return Object.fromEntries(
     agents.map((a) => [a, config.agents[a].enabled && available[a]]),
   ) as Record<Agent, boolean>;
+}
+
+export function parseOpenCodeGoUsage(
+  value: unknown,
+  pool: string,
+  now = Date.now(),
+): Usage {
+  const meter = z.object({
+    percent: z.number().min(0),
+    resetsAt: z.string().nullable().optional(),
+    status: z.string().optional(),
+  });
+  const { usage } = z
+    .object({
+      usage: z.object({ rolling: meter, weekly: meter, monthly: meter }),
+    })
+    .parse(value);
+  const windows = (["rolling", "weekly", "monthly"] as const).map((id) => {
+    const { percent, resetsAt, status } = usage[id];
+    const reset = resetsAt ? Date.parse(resetsAt) : NaN;
+    return {
+      id,
+      kind: id === "rolling" ? "5h" : id,
+      windowMinutes: id === "rolling" ? 300 : id === "weekly" ? 10080 : null,
+      remainingPercent:
+        status === "rate-limited" ? 0 : Math.max(0, 100 - percent),
+      ...(Number.isFinite(reset) ? { resetsAt: reset } : {}),
+    };
+  });
+  const limiting = windows.reduce((left, right) =>
+    left.remainingPercent <= right.remainingPercent ? left : right,
+  );
+  return {
+    agent: "opencode",
+    pool,
+    quality: "measured",
+    observedAt: now,
+    note: "OpenCode Go allowance endpoint, no inference",
+    remainingPercent: limiting.remainingPercent,
+    resetsAt: limiting.resetsAt,
+    windows,
+  };
+}
+
+export async function refreshOpenCodeGoUsage(store: Store, config: Config) {
+  const agent = "opencode";
+  const pool = config.agents[agent].pool;
+  const previous = store.usage(agent);
+  let issue: Usage["allowanceIssue"] = "unavailable";
+  try {
+    const path = join(
+      process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"),
+      "opencode",
+      "auth.json",
+    );
+    const auth = z
+      .object({
+        "opencode-go": z.object({
+          type: z.enum(["api", "key"]),
+          key: z.string().min(1).max(4096),
+        }),
+      })
+      .parse(JSON.parse(readFileSync(path, "utf8")));
+    const response = await fetch("https://opencode.ai/inference/go/v1/usage", {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${auth["opencode-go"].key}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(4000),
+    });
+    if (response.status === 401) issue = "credential_rejected";
+    if (response.status === 403) issue = "access_denied";
+    if (!response.ok) throw new Error("OpenCode Go usage endpoint unavailable");
+    const reading = parseOpenCodeGoUsage(await response.json(), pool);
+    store.setUsage({ ...previous, ...reading, allowanceIssue: undefined });
+  } catch {
+    // Preserve the age of the last good measurement if the endpoint fails.
+    const cached =
+      previous?.pool === pool && previous.quality === "measured"
+        ? previous
+        : unknownUsage(
+            previous,
+            agent,
+            pool,
+            "OpenCode Go allowance unavailable; local sign-in is tracked separately",
+          );
+    store.setUsage({ ...cached, allowanceIssue: issue });
+  }
+  return store.usage(agent);
 }
 
 export function parseAntigravityUsage(

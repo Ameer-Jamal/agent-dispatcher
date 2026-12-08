@@ -22,8 +22,7 @@
     "antigravity": {
       "command": "agy",
       "pool": "antigravity-primary",
-      "enabled": false,
-      "model": "Gemini 3.8 Flash (High)"
+      "enabled": false
     },
     "opencode": {
       "command": "opencode",

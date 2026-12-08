@@ -2,13 +2,13 @@
 
 The originating conversation remains in Codex or Claude Code. All five adapters can work behind those coordinators; the three new adapters do not add automatic push delivery into Cursor, Antigravity or OpenCode conversations.
 
-| Worker      | Authentication/billing                                                      | Usage evidence                                               | Default model           | Status at verification                       |
-| ----------- | --------------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------- | -------------------------------------------- |
-| Codex       | ChatGPT account                                                             | Measured allowance windows                                   | CLI default             | Live worker passed                           |
-| Claude Code | Existing claude.ai Enterprise login                                         | Unknown remaining allowance; observed tokens/quota errors    | CLI default             | Live worker passed                           |
-| Cursor      | Account login plus accessible models; API-key environment removed           | Unknown plan/allowance                                       | auto                    | Cached login had no models; disabled locally |
-| Antigravity | Google account; API/ADC/gateway environment removed; extra credits disabled | Measured Gemini and Claude/GPT group windows                 | Gemini 3.8 Flash (High) | Live worker passed                           |
-| OpenCode    | Saved Go credential; only opencode-go provider allowed                      | Unknown remaining Go allowance; observed tokens/quota errors | opencode-go/minimax-m3  | Live worker passed                           |
+| Worker      | Authentication/billing                                                      | Usage evidence                                               | Default model          | Status at verification                                        |
+| ----------- | --------------------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------- | ------------------------------------------------------------- |
+| Codex       | ChatGPT account                                                             | Measured allowance windows                                   | CLI default            | Live worker passed                                            |
+| Claude Code | Existing claude.ai Enterprise login                                         | Unknown remaining allowance; observed tokens/quota errors    | CLI default            | Live worker passed                                            |
+| Cursor      | Account login and configured model in CLI list; API-key environment removed | Unknown plan/allowance                                       | auto                   | Empty model lists or an absent configured model block routing |
+| Antigravity | Google account; API/ADC/gateway environment removed; extra credits disabled | Measured Gemini and Claude/GPT group windows                 | CLI default            | Live worker passed                                            |
+| OpenCode    | Saved Go credential; only opencode-go provider allowed                      | Unknown remaining Go allowance; observed tokens/quota errors | opencode-go/minimax-m3 | Live worker passed                                            |
 
 OpenCode's saved OpenAI connection is deliberately excluded. Antigravity's Claude/GPT quota belongs to Antigravity's subscription pool rather than the standalone Claude/Codex account pools. Never count multiple tools connected to one account as independent allowance.
 
@@ -23,7 +23,7 @@ OpenCode's saved OpenAI connection is deliberately excluded. Antigravity's Claud
 
 Coordinators should select `maintenance` for routine test updates, mechanical renames, formatting, dependency updates and small bounded fixes. These tasks go to OpenCode first when enabled and authenticated; code edits do not automatically make a task `implementation`. Substantial features and complex fixes use `implementation`. This classification is included in the MCP input schema and installed coordinator policies.
 
-These are provisional capability preferences, not benchmark claims or a goal to consume all subscriptions. Authentication, enabled status, quota cooldown and measured exhaustion filter the list. Automatic Codex launches still require fresh headroom above the reserve. Explicit preferences pin the agent and do not bypass disabled status or exhausted quotas.
+These are provisional capability preferences, not benchmark claims or a goal to consume all subscriptions. Authentication, enabled status, quota cooldown and measured exhaustion filter the list. Automatic Codex launches still require fresh headroom above the reserve. Explicit preferences pin the agent and do not bypass disabled status or exhausted quotas. Measured exhaustion is only conclusive while the observation is fresh; a stale zero reading leaves eligibility unknown, but an active quota cooldown always excludes the worker.
 
 New adapters are disabled when loading old configuration. Enable only the workers you intend to use. Model overrides require an explicit agent preference, and OpenCode overrides must remain under `opencode-go/`. Failed or uncertain execution is not replayed automatically; the existing one-fallback limit remains.
 

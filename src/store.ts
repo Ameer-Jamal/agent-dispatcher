@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { chmodSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
   privateDir,
@@ -43,6 +43,54 @@ export interface NeedsInput {
   /** File name inside the task's artifact directory. */
   attemptArtifact: string;
 }
+/** Attempt outcome categories from the adapter's closed Outcome kinds. */
+export type AttemptOutcome =
+  "success" | "quota" | "availability" | "permission" | "failure";
+/** How the agent for an attempt was chosen; a closed set so no coordinator text is persisted. */
+export type RoutingCategory =
+  | "explicit"
+  | "capability"
+  | "preference"
+  | "fallback"
+  | "review_retry"
+  | "model_retry";
+/**
+ * Compact per-attempt metadata for analytics. Holds only closed enums, model identifiers,
+ * timings and allowance numbers: never goals, paths, prompts, output or error text.
+ */
+export interface AttemptRecord {
+  attempt: number;
+  agent: Agent;
+  /** Configured billing pool at attempt time. */
+  provider: string;
+  /** Model the task input requested; null when the caller left it to the dispatcher. */
+  requestedModel: string | null;
+  /** Model passed to the worker CLI; null means the CLI's own default, unknown locally. */
+  resolvedModel: string | null;
+  /** Model named in the worker's structured output; omitted unless reported unambiguously. */
+  observedModel?: string;
+  startedAt: number;
+  finishedAt: number;
+  durationMs: number;
+  /** Total tokens reported by the adapter, when available. */
+  tokens?: number;
+  outcome: AttemptOutcome;
+  authFailure?: boolean;
+  /** The provider explicitly rejected resolvedModel before any worker progress. */
+  modelRejected?: boolean;
+  /** Same-provider retry with the model flag omitted after a startup model rejection. */
+  modelFallback?: { from: string; reason: "model_rejected" };
+  stopReason?: "timeout" | "cancelled" | "other";
+  routing: RoutingCategory;
+  /** Cached allowance state the router saw when the attempt started. */
+  usageAtStart: {
+    quality: Usage["quality"] | "none";
+    observedAt?: number;
+    ageSeconds?: number;
+    remainingPercent?: number;
+    blocked?: boolean;
+  };
+}
 export interface Task {
   id: string;
   input: TaskInput;
@@ -68,6 +116,8 @@ export interface Task {
   snoozeJobId?: string;
   /** Unix ms of the first terminal transition; absent on records written before it existed. */
   finishedAt?: number;
+  /** Per-attempt analytics metadata; absent on records written before it existed. */
+  attemptLog?: AttemptRecord[];
 }
 export interface Usage {
   agent: Agent;
@@ -77,8 +127,10 @@ export interface Usage {
   remainingPercent?: number;
   resetsAt?: number;
   blockedUntil?: number;
+  cooldownReason?: "quota" | "auth" | "manual";
   note?: string;
   lastTaskTokens?: number;
+  allowanceIssue?: "credential_rejected" | "access_denied" | "unavailable";
   windows?: {
     id: string;
     group?: string;
@@ -90,9 +142,19 @@ export interface Usage {
 }
 export class Store {
   db: DatabaseSync;
-  constructor(public state: string) {
-    privateDir(state);
+  constructor(
+    public state: string,
+    options: { readOnly?: boolean } = {},
+  ) {
     const path = join(state, "dispatcher.sqlite");
+    if (options.readOnly) {
+      // Reporting must not create, migrate or re-permission state.
+      if (!existsSync(path)) throw new Error("No dispatcher state database");
+      this.db = new DatabaseSync(path, { readOnly: true });
+      this.db.exec("PRAGMA busy_timeout=5000;");
+      return;
+    }
+    privateDir(state);
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
