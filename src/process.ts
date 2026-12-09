@@ -1,4 +1,23 @@
 import { spawn, execFileSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+
+/**
+ * Homebrew's versioned Cellar path disappears (or breaks) on `brew upgrade`.
+ * Written into client configs and services, prefer the stable `opt` symlink
+ * when it resolves to the same binary.
+ */
+export function nodeExecutable(execPath = process.execPath) {
+  const match = /^(.*)\/Cellar\/node\/[^/]+\/bin\/node$/.exec(execPath);
+  if (!match) return execPath;
+  const stable = `${match[1]}/opt/node/bin/node`;
+  try {
+    return existsSync(stable) && realpathSync(stable) === realpathSync(execPath)
+      ? stable
+      : execPath;
+  } catch {
+    return execPath;
+  }
+}
 export function subscriptionEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env, AGENT_DISPATCHER_WORKER: "1" };
   for (const key of Object.keys(env)) {

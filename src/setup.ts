@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { run } from "./process.js";
+import { run, nodeExecutable } from "./process.js";
 import { entry } from "./dispatcher.js";
 import { coordinatorInstructions } from "./coordinator.js";
 import { installClientPolicies } from "./client-policy.js";
@@ -23,7 +23,7 @@ const xml = (s: string) =>
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 export function launchAgent(state: string) {
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${[process.execPath, entry, "--state", state, "worker"].map((s) => `<string>${xml(s)}</string>`).join("")}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(process.env.PATH ?? "/usr/bin:/bin")}</string></dict><key>StandardOutPath</key><string>${xml(join(state, "service.log"))}</string><key>StandardErrorPath</key><string>${xml(join(state, "service-error.log"))}</string></dict></plist>\n`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${[nodeExecutable(), entry, "--state", state, "worker"].map((s) => `<string>${xml(s)}</string>`).join("")}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(process.env.PATH ?? "/usr/bin:/bin")}</string></dict><key>StandardOutPath</key><string>${xml(join(state, "service.log"))}</string><key>StandardErrorPath</key><string>${xml(join(state, "service-error.log"))}</string></dict></plist>\n`;
 }
 export async function service(
   state: string,
@@ -116,7 +116,7 @@ export function registerClients(state: string) {
   let text = existsSync(codexPath) ? readFileSync(codexPath, "utf8") : "";
   if (!/^\[mcp_servers\.agent-dispatcher\]/m.test(text)) {
     backup(codexPath);
-    text += `\n[mcp_servers.agent-dispatcher]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify([entry, "--state", state, "serve"])}\n`;
+    text += `\n[mcp_servers.agent-dispatcher]\ncommand = ${JSON.stringify(nodeExecutable())}\nargs = ${JSON.stringify([entry, "--state", state, "serve"])}\n`;
     writeFileSync(codexPath, text, { mode: 0o600 });
   }
   const claudePath = join(homedir(), ".claude.json");
@@ -128,7 +128,7 @@ export function registerClients(state: string) {
     backup(claudePath);
     claude.mcpServers["agent-dispatcher"] = {
       type: "stdio",
-      command: process.execPath,
+      command: nodeExecutable(),
       args: [entry, "--state", state, "serve"],
     };
     writeFileSync(claudePath, JSON.stringify(claude, null, 2) + "\n", {
@@ -151,7 +151,7 @@ export function unregisterClients(state: string) {
       /^\[mcp_servers\.agent-dispatcher\][\s\S]*?(?=^\[|$(?![\s\S]))/m,
     )?.[0];
     if (
-      block?.includes(`command = ${JSON.stringify(process.execPath)}`) &&
+      block?.includes(`command = ${JSON.stringify(nodeExecutable())}`) &&
       block.includes(
         `args = ${JSON.stringify([entry, "--state", state, "serve"])}`,
       )
@@ -166,7 +166,7 @@ export function unregisterClients(state: string) {
     const config = JSON.parse(readFileSync(claudePath, "utf8"));
     const item = config.mcpServers?.["agent-dispatcher"];
     if (
-      item?.command === process.execPath &&
+      item?.command === nodeExecutable() &&
       JSON.stringify(item.args) ===
         JSON.stringify([entry, "--state", state, "serve"])
     ) {
@@ -206,7 +206,7 @@ export async function launchClaude(
     JSON.stringify({
       mcpServers: {
         "agent-dispatcher": {
-          command: process.execPath,
+          command: nodeExecutable(),
           args: [entry, "--state", state, "serve", "--channel"],
           env: { AGENT_DISPATCHER_CLAUDE_SESSION: sessionId },
         },

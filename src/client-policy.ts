@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { parse, modify, applyEdits, type ParseError } from "jsonc-parser";
 import { coordinatorInstructions } from "./coordinator.js";
 import { entry } from "./dispatcher.js";
+import { nodeExecutable } from "./process.js";
 
 const start = "<!-- agent-dispatcher:managed:start -->";
 const end = "<!-- agent-dispatcher:managed:end -->";
@@ -76,7 +77,7 @@ export function installClientPolicies(
   ].map((p) => join(home, p));
   for (const path of policies) managedPolicy(path, remove);
   const mcp = {
-    command: process.execPath,
+    command: nodeExecutable(),
     args: [entry, "--state", state, "serve"],
   };
   for (const path of [
@@ -95,11 +96,11 @@ export function installClientPolicies(
   edit(
     openCode,
     ["mcp", "servers", "agent-dispatcher"],
-    { type: "local", command: [process.execPath, ...mcp.args] },
+    { type: "local", command: [nodeExecutable(), ...mcp.args] },
     remove,
   );
   const hook = (client: string) =>
-    [process.execPath, entry, "--state", state, "session-context", client]
+    [nodeExecutable(), entry, "--state", state, "session-context", client]
       .map(quote)
       .join(" ");
   // Add/remove only our own hook; keep every unrelated matcher and hook.
